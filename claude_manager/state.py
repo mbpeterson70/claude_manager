@@ -1,0 +1,85 @@
+"""Per-session state files shared between the Claude Code hook and the TUI.
+
+One JSON file per tmux session: ~/.claude/manager/state/<tmux-session>.json
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import tempfile
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+SESSION_PREFIX = "claude-"
+STATE_DIR = Path(
+    os.environ.get("CLAUDE_MANAGER_STATE_DIR", Path.home() / ".claude" / "manager" / "state")
+)
+
+# Raw statuses written by the hook.
+WORKING = "working"
+WAITING = "waiting"  # blocked on a permission prompt / question
+DONE = "done"
+ENDED = "ended"  # Claude process exited (tmux session may still be alive)
+
+
+def _path(session: str) -> Path:
+    return STATE_DIR / f"{session}.json"
+
+
+def load(session: str) -> dict:
+    try:
+        return json.loads(_path(session).read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _write(session: str, data: dict) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=STATE_DIR, prefix=".tmp-")
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, _path(session))
+
+
+@contextmanager
+def edit(session: str):
+    """Locked read-modify-write of a session's state. Yields a mutable dict."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(STATE_DIR / f".{session}.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        data = load(session)
+        yield data
+        data["updated_at"] = time.time()
+        _write(session, data)
+
+
+def mark_checked(session: str) -> None:
+    """User has looked at the session: done+unchecked -> done+checked."""
+    if not session.startswith(SESSION_PREFIX) or not _path(session).exists():
+        return
+    with edit(session) as s:
+        if s.get("status") == DONE:
+            s["checked"] = True
+
+
+def display_status(info: dict) -> str:
+    """Collapse raw state into what the TUI colors by."""
+    status = info.get("status")
+    if status == DONE:
+        return "checked" if info.get("checked") else "unchecked"
+    if status in (WORKING, WAITING, ENDED):
+        return status
+    return "unknown"
+
+
+def prune(live_sessions: set[str]) -> None:
+    """Delete state files for tmux sessions that no longer exist."""
+    if not STATE_DIR.exists():
+        return
+    for p in STATE_DIR.glob(f"{SESSION_PREFIX}*.json"):
+        if p.stem not in live_sessions:
+            p.unlink(missing_ok=True)
+            (STATE_DIR / f".{p.stem}.lock").unlink(missing_ok=True)

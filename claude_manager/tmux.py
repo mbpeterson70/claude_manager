@@ -1,0 +1,43 @@
+"""Thin wrappers around the tmux CLI."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+
+from .state import SESSION_PREFIX
+
+
+def _run(*args: str) -> str | None:
+    try:
+        r = subprocess.run(["tmux", *args], capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+def list_claude_sessions() -> list[str]:
+    out = _run("list-sessions", "-F", "#{session_name}") or ""
+    return sorted(n for n in out.splitlines() if n.startswith(SESSION_PREFIX))
+
+
+def session_of_pane(pane: str) -> str | None:
+    out = _run("display-message", "-p", "-t", pane, "#{session_name}")
+    return out.strip() if out else None
+
+
+def has_focused_client(session: str) -> bool:
+    """True if a terminal showing this session currently has focus.
+
+    Needs `focus-events on` in tmux; otherwise the flag is never set.
+    """
+    out = _run("list-clients", "-t", f"={session}", "-F", "#{client_flags}") or ""
+    return any("focused" in line.split(",") for line in out.splitlines())
+
+
+def inside_tmux() -> bool:
+    return bool(os.environ.get("TMUX"))
+
+
+def switch_to(session: str) -> None:
+    _run("switch-client", "-t", f"={session}")
