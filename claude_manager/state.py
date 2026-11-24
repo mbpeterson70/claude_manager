@@ -83,3 +83,16 @@ def prune(live_sessions: set[str]) -> None:
         if p.stem not in live_sessions:
             p.unlink(missing_ok=True)
             (STATE_DIR / f".{p.stem}.lock").unlink(missing_ok=True)
+
+
+def find_by_session_id(session_id: str) -> str | None:
+    """tmux session whose state already recorded this Claude session_id."""
+    if not STATE_DIR.exists():
+        return None
+    for p in STATE_DIR.glob(f"{SESSION_PREFIX}*.json"):
+        try:
+            if json.loads(p.read_text()).get("session_id") == session_id:
+                return p.stem
+        except (OSError, ValueError):
+            continue
+    return None

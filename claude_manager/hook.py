@@ -14,6 +14,7 @@ import json
 import os
 import sys
 import time
+from pathlib import Path
 
 from . import state, tmux
 
@@ -49,21 +50,60 @@ def last_assistant_text(transcript_path: str | None) -> str:
     return ""
 
 
+def _job_name() -> str | None:
+    """Session name recorded by Claude Code's background daemon for this job, if any."""
+    job_dir = os.environ.get("CLAUDE_JOB_DIR")
+    if not job_dir:
+        return None
+    try:
+        return json.loads((Path(job_dir) / "state.json").read_text()).get("name")
+    except (OSError, ValueError):
+        return None
+
+
+def find_session(event: dict) -> str | None:
+    """Which claude-* tmux session this Claude process belongs to.
+
+    1. The tmux pane Claude was started in ($TMUX_PANE).
+    Fallbacks for sessions Claude Code has moved to its background daemon, which run outside
+    tmux, mapping Claude session name <name> -> tmux session claude-<name>:
+    2. $CLAUDE_CODE_SESSION_NAME
+    3. the name in the daemon's job state ($CLAUDE_JOB_DIR/state.json)
+    4. a state file that already recorded this Claude session_id
+    """
+    pane = os.environ.get("TMUX_PANE")
+    if pane:
+        session = tmux.session_of_pane(pane)
+        if session and session.startswith(state.SESSION_PREFIX):
+            return session
+    for name in (os.environ.get("CLAUDE_CODE_SESSION_NAME"), _job_name()):
+        if name and tmux.session_exists(state.SESSION_PREFIX + name):
+            return state.SESSION_PREFIX + name
+    if event.get("session_id"):
+        return state.find_by_session_id(event["session_id"])
+    return None
+
+
 def handle_claude_event(event: dict, session: str) -> None:
     name = event.get("hook_event_name")
     now = time.time()
+
+    # Remember where/which Claude session this is (used by fork). Only on events that write anyway.
+    ident = {k: event[k] for k in ("session_id", "cwd") if event.get(k)}
 
     if name == "SessionStart":
         if event.get("source") == "compact":
             return
         with state.edit(session) as s:
-            s.update(status=state.DONE, checked=True, waiting_message=None)
+            s.update(status=state.DONE, checked=True, waiting_message=None, **ident)
             s.setdefault("last_message", "(new session)")
             s.setdefault("last_response_at", now)
 
     elif name == "UserPromptSubmit":
         with state.edit(session) as s:
-            s.update(status=state.WORKING, checked=True, waiting_message=None, working_since=now)
+            s.update(
+                status=state.WORKING, checked=True, waiting_message=None, working_since=now, **ident
+            )
 
     elif name == "PreToolUse":
         # Configured only for AskUserQuestion: Claude is about to block on the user.
@@ -95,11 +135,26 @@ def handle_claude_event(event: dict, session: str) -> None:
                 waiting_message=None,
                 last_response_at=now,
                 last_message=text or s.get("last_message", ""),
+                **ident,
             )
 
     elif name == "SessionEnd":
         with state.edit(session) as s:
             s.update(status=state.ENDED, waiting_message=None)
+
+
+DEBUG_FLAG = state.STATE_DIR.parent / "debug"  # touch this file to log every hook call
+
+
+def _debug_log(event: dict, session: str | None) -> None:
+    if not DEBUG_FLAG.exists():
+        return
+    env = {k: v for k, v in os.environ.items()
+           if k.startswith(("TMUX", "CLAUDE")) and not any(s in k for s in ("TOKEN", "SOCK", "AUTH"))}
+    entry = {"t": time.time(), "session": session, "env": env,
+             "event": {k: v for k, v in event.items() if k != "last_assistant_message"}}
+    with open(state.STATE_DIR.parent / "hook-debug.jsonl", "a") as f:
+        f.write(json.dumps(entry) + "\n")
 
 
 def main() -> None:
@@ -108,13 +163,10 @@ def main() -> None:
             state.mark_checked(sys.argv[2])
             return
         event = json.load(sys.stdin)
-        pane = os.environ.get("TMUX_PANE")
-        if not pane:
-            return
-        session = tmux.session_of_pane(pane)
-        if not session or not session.startswith(state.SESSION_PREFIX):
-            return
-        handle_claude_event(event, session)
+        session = find_session(event)
+        _debug_log(event, session)
+        if session:
+            handle_claude_event(event, session)
     except Exception:  # noqa: BLE001 - never interfere with Claude
         if os.environ.get("CM_HOOK_DEBUG"):
             raise

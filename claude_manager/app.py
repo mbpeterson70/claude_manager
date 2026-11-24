@@ -3,21 +3,21 @@
 from __future__ import annotations
 
 import os
+import sys
 import textwrap
 import time
 
-from rich.console import Group
 from rich.panel import Panel
 from rich.text import Text
+from textual import work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import VerticalScroll
+from textual.screen import Screen
 from textual.widget import Widget
 from textual.widgets import Static
 
-from . import state, tmux
-
-PREVIEW_LINES = 6
+from . import config, pickers, state, tmux
 
 COLORS = {
     "working": "dodger_blue1",
@@ -52,18 +52,23 @@ def ago(ts: float | None) -> str:
     return f"{h // 24}d {h % 24}h"
 
 
-def tail_wrapped(text: str, width: int, n: int) -> list[str]:
+def head_wrapped(text: str, width: int, n: int) -> list[str]:
+    """First n display lines of text (blank lines dropped), with … if anything was cut."""
     lines: list[str] = []
     for raw in text.strip().splitlines():
-        if not raw.strip():
-            continue
-        lines.extend(textwrap.wrap(raw, width=max(10, width)) or [""])
-    return lines[-n:]
+        if raw.strip():
+            lines.extend(textwrap.wrap(raw, width=max(10, width)) or [""])
+        if len(lines) > n:
+            break
+    if len(lines) > n:
+        lines = lines[:n]
+        lines[-1] = lines[-1][: max(0, width - 2)] + " …"
+    return lines
 
 
 class SessionRow(Widget):
     DEFAULT_CSS = """
-    SessionRow { height: auto; padding: 0 1; }
+    SessionRow { height: 1; padding: 0 1; }
     SessionRow.-selected { background: $boost; }
     """
 
@@ -75,58 +80,88 @@ class SessionRow(Widget):
 
     def set_info(self, info: dict) -> None:
         self.info = info
-        self.refresh(layout=True)
+        self.refresh()
 
     def set_selected(self, selected: bool) -> None:
         self.selected = selected
         self.set_class(selected, "-selected")
-        self.refresh(layout=True)
+        self.refresh()
 
     def render(self):
         status = state.display_status(self.info)
         color = COLORS[status]
-        short = self.session_name.removeprefix(state.SESSION_PREFIX)
-
-        header = Text(no_wrap=True, overflow="ellipsis")
-        header.append("▶ " if self.selected else "  ", style="bold")
-        header.append("● ", style=color)
-        header.append(f"{short:<28}", style=f"bold {color}")
-        header.append(f"{LABELS[status]:<12}", style=color)
+        text = Text(no_wrap=True, overflow="ellipsis")
+        text.append("▶ " if self.selected else "  ", style="bold")
+        text.append("● ", style=color)
+        text.append(f"{self.session_name.removeprefix(state.SESSION_PREFIX):<28}", style=f"bold {color}")
+        text.append(f"{LABELS[status]:<12}", style=color)
         ts = self.info.get("last_response_at")
-        header.append(f"{ago(ts) + ' ago' if ts else '—':>12}", style="dim")
-        if not self.selected:
-            return header
+        text.append(f"{ago(ts) + ' ago' if ts else '—':>12}", style="dim")
+        return text
 
+
+class DetailPanel(Widget):
+    """Start of the highlighted session's latest reply, shown under the table."""
+
+    DEFAULT_CSS = "DetailPanel { height: auto; padding: 0 1; margin-top: 1; }"
+
+    def __init__(self, preview_lines: int) -> None:
+        super().__init__()
+        self.preview_lines = preview_lines
+        self.session: str | None = None
+        self.info: dict = {}
+
+    def show(self, session: str | None, info: dict) -> None:
+        self.session, self.info = session, info
+        self.refresh(layout=True)
+
+    def render(self):
+        if not self.session:
+            return Text("")
+        status = state.display_status(self.info)
+        color = COLORS[status]
+        reply = self.info.get("last_message") or "(no response recorded yet)"
         if status == "waiting":
-            body = self.info.get("waiting_message") or "Waiting for input"
+            body = f"⚠ {self.info.get('waiting_message') or 'Waiting for input'}\n\n{reply}"
         elif status == "working":
-            body = f"(working for {ago(self.info.get('working_since'))})\n" + (
-                self.info.get("last_message") or ""
-            )
+            body = f"(working for {ago(self.info.get('working_since'))}; previous reply:)\n{reply}"
         else:
-            body = self.info.get("last_message") or "(no response recorded yet)"
-        width = (self.size.width or 80) - 8
-        preview = Text("\n".join(tail_wrapped(body, width, PREVIEW_LINES)), style=color)
-        return Group(header, Panel(preview, border_style=color, padding=(0, 1)))
+            body = reply
+        width = (self.size.width or 80) - 6
+        lines = head_wrapped(body, width, self.preview_lines)
+        title = Text.assemble(
+            (f" {self.session.removeprefix(state.SESSION_PREFIX)} ", f"bold {color}"),
+            (f"· {LABELS[status]} ", color),
+        )
+        cwd = self.info.get("cwd")
+        subtitle = Text(f" {pickers.short(cwd)} ", style="dim") if cwd else None
+        return Panel(
+            Text("\n".join(lines), style=color),
+            title=title, title_align="left", subtitle=subtitle, subtitle_align="right",
+            border_style=color, padding=(0, 1),
+        )
 
 
-class ManagerApp(App):
-    TITLE = "claude-manager"
+class MainScreen(Screen):
     CSS = """
     #title { height: 1; padding: 0 1; background: $panel; text-style: bold; }
-    #list { height: 1fr; }
-    #help { height: 1; padding: 0 1; color: $text-muted; }
+    #list { height: auto; max-height: 60%; }
+    #help { height: 1; padding: 0 1; color: $text-muted; dock: bottom; }
     #empty { padding: 1 2; color: $text-muted; }
     """
     BINDINGS = [
         Binding("up,k", "move(-1)", "Up", priority=True),
         Binding("down,j", "move(1)", "Down", priority=True),
-        Binding("enter,right,l", "enter_session", "Enter", priority=True),
-        Binding("q,ctrl+c", "quit", "Quit", priority=True),
+        Binding("enter,right,l", "enter_session", "Attach", priority=True),
+        Binding("n", "new_session", "New"),
+        Binding("r", "resume_session", "Resume"),
+        Binding("f", "fork_session", "Fork"),
+        Binding("q,ctrl+c", "app.quit", "Quit", priority=True),
     ]
 
-    def __init__(self) -> None:
+    def __init__(self, cfg: dict) -> None:
         super().__init__()
+        self.cfg = cfg
         self.rows: list[SessionRow] = []
         self.index = 0
 
@@ -135,11 +170,16 @@ class ManagerApp(App):
         scroll = VerticalScroll(id="list")
         scroll.can_focus = False
         yield scroll
-        yield Static("↑/↓ move · enter/→ attach · q quit", id="help")
+        yield DetailPanel(int(self.cfg["preview_lines"]))
+        yield Static(
+            "↑/↓ move · enter/→ attach · n new · r resume · f fork · q quit", id="help"
+        )
 
     async def on_mount(self) -> None:
         await self.refresh_sessions()
         self.set_interval(1.0, self.refresh_sessions)
+
+    # -------------------------------------------------- table
 
     async def refresh_sessions(self) -> None:
         names = tmux.list_claude_sessions()
@@ -148,16 +188,17 @@ class ManagerApp(App):
             await self._rebuild(names)
         for row in self.rows:
             row.set_info(state.load(row.session_name))
+        self._update_detail()
 
-    async def _rebuild(self, names: list[str]) -> None:
-        current = self.rows[self.index].session_name if self.rows else None
+    async def _rebuild(self, names: list[str], select: str | None = None) -> None:
+        current = select or (self.rows[self.index].session_name if self.rows else None)
         container = self.query_one("#list", VerticalScroll)
         await container.remove_children()
         self.rows = [SessionRow(n) for n in names]
         if self.rows:
             await container.mount_all(self.rows)
         else:
-            await container.mount(Static("No tmux sessions named claude-*", id="empty"))
+            await container.mount(Static("No tmux sessions named claude-* (press n to start one)", id="empty"))
         self.index = names.index(current) if current in names else min(self.index, max(0, len(names) - 1))
         self._apply_selection()
 
@@ -168,6 +209,14 @@ class ManagerApp(App):
             self.call_after_refresh(
                 self.query_one("#list", VerticalScroll).scroll_to_widget, self.rows[self.index]
             )
+        self._update_detail()
+
+    def _update_detail(self) -> None:
+        row = self.current_row()
+        self.query_one(DetailPanel).show(row.session_name if row else None, row.info if row else {})
+
+    def current_row(self) -> SessionRow | None:
+        return self.rows[self.index] if self.rows else None
 
     def action_move(self, delta: int) -> None:
         if self.rows:
@@ -175,19 +224,94 @@ class ManagerApp(App):
             self._apply_selection()
 
     def action_enter_session(self) -> None:
-        if not self.rows:
-            return
-        name = self.rows[self.index].session_name
-        state.mark_checked(name)
+        if row := self.current_row():
+            self.go_to(row.session_name)
+
+    def go_to(self, session: str) -> None:
+        state.mark_checked(session)
         if tmux.inside_tmux():
-            tmux.switch_to(name)
+            tmux.switch_to(session)
         else:
-            self.exit(name)
+            self.app.exit(session)
+
+    # -------------------------------------------------- n / r / f
+
+    def _dir_picker(self, title: str) -> pickers.DirPicker:
+        return pickers.DirPicker(title, list(self.cfg["search_roots"]), int(self.cfg["search_depth"]))
+
+    @work(exclusive=True)
+    async def action_new_session(self) -> None:
+        directory = await self.app.push_screen_wait(self._dir_picker("New Claude session: choose a folder"))
+        if not directory:
+            return
+        name = await self.app.push_screen_wait(
+            pickers.NamePrompt("Name the new session", default=os.path.basename(directory),
+                               detail=f"in {pickers.short(directory)}")
+        )
+        if name:
+            await self.launch(name, directory, ["claude", "--name", name])
+
+    @work(exclusive=True)
+    async def action_resume_session(self) -> None:
+        directory = await self.app.push_screen_wait(self._dir_picker("Resume a Claude session: choose its folder"))
+        if not directory:
+            return
+        past = await self.app.push_screen_wait(pickers.SessionPicker(directory))
+        if past is None:
+            return
+        if past == pickers.OWN_PICKER:
+            default, command = os.path.basename(directory), ["claude", "--resume"]
+        else:
+            default = past.title if past.named else os.path.basename(directory)
+            command = ["claude", "--resume", past.session_id]
+        name = await self.app.push_screen_wait(
+            pickers.NamePrompt("Name the tmux session", default=default,
+                               detail=f"in {pickers.short(directory)}")
+        )
+        if name:
+            await self.launch(name, directory, command)
+
+    @work(exclusive=True)
+    async def action_fork_session(self) -> None:
+        row = self.current_row()
+        if not row:
+            return
+        info = state.load(row.session_name)
+        short = row.session_name.removeprefix(state.SESSION_PREFIX)
+        directory = info.get("cwd") or tmux.pane_path(row.session_name)
+        if not directory:
+            self.notify(f"Can't tell which folder {short} is in.", severity="error")
+            return
+        target = info.get("session_id") or short  # session id is exact; name is a fallback
+        name = await self.app.push_screen_wait(
+            pickers.NamePrompt(f"Fork {short}: name the new session", default=f"{short}-fork",
+                               detail=f"in {pickers.short(directory)}")
+        )
+        if name:
+            await self.launch(name, directory,
+                              ["claude", "--resume", target, "--fork-session", "--name", name])
+
+    async def launch(self, name: str, directory: str, command: list[str]) -> None:
+        session = state.SESSION_PREFIX + name
+        if not tmux.new_session(session, directory, command):
+            self.notify(f"Couldn't create tmux session {session}", severity="error")
+            return
+        await self._rebuild(tmux.list_claude_sessions(), select=session)
+        self.go_to(session)
+
+
+class ManagerApp(App):
+    TITLE = "claude-manager"
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.cfg = config.load()
+
+    def on_mount(self) -> None:
+        self.push_screen(MainScreen(self.cfg))
 
 
 def main() -> None:
-    import sys
-
     if len(sys.argv) > 1:
         from . import install
 

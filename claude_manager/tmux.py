@@ -41,3 +41,27 @@ def inside_tmux() -> bool:
 
 def switch_to(session: str) -> None:
     _run("switch-client", "-t", f"={session}")
+
+
+def session_exists(session: str) -> bool:
+    return _run("has-session", "-t", f"={session}") is not None
+
+
+def pane_path(session: str) -> str | None:
+    """Current directory of the session's first pane."""
+    out = _run("display-message", "-p", "-t", f"={session}:", "#{pane_current_path}")
+    return out.strip() if out else None
+
+
+def new_session(session: str, cwd: str, command: list[str]) -> bool:
+    """Start a detached session running a shell in cwd, then type `command` into it.
+
+    Typing it (rather than making it the pane's process) means exiting Claude leaves you at a
+    shell instead of killing the session.
+    """
+    import shlex
+
+    if _run("new-session", "-d", "-s", session, "-c", cwd) is None:
+        return False
+    _run("send-keys", "-t", f"={session}:", shlex.join(command), "Enter")
+    return True
