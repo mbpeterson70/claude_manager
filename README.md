@@ -46,7 +46,10 @@ named `cm` if it isn't already running).
 | Key            | Action                                                        |
 |----------------|---------------------------------------------------------------|
 | ↑ / ↓ (j / k)  | move                                                          |
-| enter / → / l  | switch to the session                                         |
+| enter          | switch to the session                                         |
+| → / l          | action menu for the highlighted session (all the keys below)  |
+| p              | pin / unpin (pinned sessions are listed first, under "Pinned") |
+| d              | close the session (kills its tmux session; asks first)        |
 | u              | mark a finished session unseen (back to yellow) to revisit later |
 | t              | ask the highlighted session for a time estimate now           |
 | m (or ↑ to ☰ Menu) | settings menu (e.g. turn time estimates on/off)           |

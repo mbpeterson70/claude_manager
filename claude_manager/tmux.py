@@ -43,6 +43,10 @@ def switch_to(session: str) -> None:
     _run("switch-client", "-t", f"={session}")
 
 
+def kill_session(session: str) -> bool:
+    return _run("kill-session", "-t", f"={session}") is not None
+
+
 def session_exists(session: str) -> bool:
     return _run("has-session", "-t", f"={session}") is not None
 

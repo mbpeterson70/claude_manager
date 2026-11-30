@@ -8,6 +8,7 @@ import textwrap
 import time
 
 from rich.panel import Panel
+from rich.rule import Rule
 from rich.text import Text
 from textual import work
 from textual.app import App, ComposeResult
@@ -17,7 +18,7 @@ from textual.screen import ModalScreen, Screen
 from textual.widget import Widget
 from textual.widgets import Static
 
-from . import config, eta, pickers, prefs, procs, state, tmux
+from . import config, eta, pickers, pins, prefs, procs, state, tmux
 
 COLORS = {
     "working": "dodger_blue1",
@@ -175,11 +176,15 @@ class MainScreen(Screen):
     #list { height: auto; max-height: 60%; }
     #help { height: 1; padding: 0 1; color: $text-muted; dock: bottom; }
     #empty { padding: 1 2; color: $text-muted; }
+    .section { height: 1; padding: 0 1; }
     """
     BINDINGS = [
         Binding("up,k", "move(-1)", "Up", priority=True),
         Binding("down,j", "move(1)", "Down", priority=True),
-        Binding("enter,right,l", "enter_session", "Attach", priority=True),
+        Binding("enter", "enter_session", "Attach", priority=True),
+        Binding("right,l", "open_actions", "Actions", priority=True),
+        Binding("p", "toggle_pin", "Pin"),
+        Binding("d", "close_session", "Close"),
         Binding("u", "mark_unseen", "Mark unseen"),
         Binding("t", "ask_eta", "Time estimate"),
         Binding("m", "open_menu", "Menu"),
@@ -195,6 +200,7 @@ class MainScreen(Screen):
         self.rows: list[SessionRow] = []
         self.index = 0  # -1 = the Menu tab
         self.eta_inflight: set[str] = set()
+        self.shown_layout: tuple = ()  # (ordered names, number pinned) currently on screen
 
     def compose(self) -> ComposeResult:
         yield Static(id="title")
@@ -203,7 +209,7 @@ class MainScreen(Screen):
         yield scroll
         yield DetailPanel(int(self.cfg["preview_lines"]))
         yield Static(
-            "↑/↓ move · enter/→ attach · u unseen · t eta · n new · r resume · f fork · m menu · q quit", id="help"
+            "↑/↓ move · enter attach · → actions · p pin · d close · u unseen · t eta · n new · r resume · f fork · m menu · q quit", id="help"
         )
 
     async def on_mount(self) -> None:
@@ -216,7 +222,7 @@ class MainScreen(Screen):
     async def refresh_sessions(self) -> None:
         names = tmux.list_claude_sessions()
         state.prune(set(names))
-        if names != [r.session_name for r in self.rows]:
+        if self._layout(names) != self.shown_layout:
             await self._rebuild(names)
         table = procs.ProcTable()
         for row in self.rows:
@@ -227,14 +233,26 @@ class MainScreen(Screen):
             row.set_info(info)
         self._update_detail()
 
+    @staticmethod
+    def _layout(names: list[str]) -> tuple:
+        pinned = pins.load()
+        top = [n for n in names if n in pinned]
+        return tuple(top + [n for n in names if n not in pinned]), len(top)
+
     async def _rebuild(self, names: list[str], select: str | None = None) -> None:
         row = self.current_row()
         current = select or (row.session_name if row else None)
+        self.shown_layout = self._layout(names)
+        names, n_pinned = list(self.shown_layout[0]), self.shown_layout[1]
         container = self.query_one("#list", VerticalScroll)
         await container.remove_children()
         self.rows = [SessionRow(n) for n in names]
-        if self.rows:
-            await container.mount_all(self.rows)
+        widgets: list[Widget] = list(self.rows)
+        if n_pinned:
+            widgets.insert(0, Static(Rule("Pinned", align="left", style="grey50"), classes="section"))
+            widgets.insert(n_pinned + 1, Static(Rule("Other sessions", align="left", style="grey50"), classes="section"))
+        if widgets:
+            await container.mount_all(widgets)
         else:
             await container.mount(Static("No tmux sessions named claude-* (press n to start one)", id="empty"))
         if current in names:
@@ -284,6 +302,57 @@ class MainScreen(Screen):
         else:
             short = row.session_name.removeprefix(state.SESSION_PREFIX)
             self.notify(f"{short} isn't finished, so there's nothing to mark.", timeout=3)
+
+    def _short(self, row: SessionRow) -> str:
+        return row.session_name.removeprefix(state.SESSION_PREFIX)
+
+    async def action_toggle_pin(self) -> None:
+        if row := self.current_row():
+            now_pinned = pins.toggle(row.session_name)
+            await self._rebuild(tmux.list_claude_sessions(), select=row.session_name)
+            self.notify(f"{'Pinned' if now_pinned else 'Unpinned'} {self._short(row)}", timeout=2)
+
+    @work(exclusive=True)
+    async def action_close_session(self) -> None:
+        row = self.current_row()
+        if not row:
+            return
+        short = self._short(row)
+        ok = await self.app.push_screen_wait(ConfirmScreen(
+            f"Close {short}?",
+            f"Kills tmux session {row.session_name} and the Claude running in it. "
+            "The conversation is saved; you can bring it back with r (resume).",
+        ))
+        if not ok:
+            return
+        if tmux.kill_session(row.session_name):
+            self.notify(f"Closed {short}", timeout=2)
+        else:
+            self.notify(f"Couldn't close {row.session_name}", severity="error")
+        await self.refresh_sessions()
+
+    def action_open_actions(self) -> None:
+        if self.index == -1:
+            self.action_open_menu()
+            return
+        row = self.current_row()
+        if not row:
+            return
+        status = state.display_status(row.info)
+        actions = [
+            ("enter", "enter_session", "Attach", True),
+            ("p", "toggle_pin", "Unpin" if row.session_name in pins.load() else "Pin", True),
+            ("u", "mark_unseen", "Mark unseen", status == "checked"),
+            ("t", "ask_eta", "Ask for a time estimate",
+             self._eta_enabled() and status in ("working", "background", "waiting")),
+            ("f", "fork_session", "Fork into a new session", True),
+            ("d", "close_session", "Close session", True),
+        ]
+        top = row.region.y + 1 if row.region.height else 2
+        self.app.push_screen(
+            ActionMenu(self._short(row), actions, top),
+            lambda action: action and self.call_later(self.run_action, action),
+        )
 
     def action_open_menu(self) -> None:
         self.app.push_screen(MenuScreen(self.app.prefs), lambda _: self.call_later(self.refresh_sessions))
@@ -430,6 +499,81 @@ class MainScreen(Screen):
             return
         await self._rebuild(tmux.list_claude_sessions(), select=session)
         self.go_to(session)
+
+
+class ActionMenu(ModalScreen[str | None]):
+    """Pop-up list of things to do to one session. Returns the chosen action name."""
+
+    DEFAULT_CSS = """
+    ActionMenu { align: left top; background: $background 40%; }
+    #actions { width: 44; height: auto; margin: 0 0 0 4; padding: 0 1;
+               border: round $accent; background: $surface; }
+    """
+    BINDINGS = [
+        Binding("up,k", "move(-1)", priority=True),
+        Binding("down,j", "move(1)", priority=True),
+        Binding("enter,right,l,space", "choose", priority=True),
+        Binding("escape,left,h,q", "dismiss(None)", priority=True),
+    ]
+
+    def __init__(self, title: str, actions: list[tuple[str, str, str, bool]], top: int) -> None:
+        """actions: (key hint, action name, label, applicable now)."""
+        super().__init__()
+        self.title_text, self.actions, self.top = title, actions, top
+        self.index = 0
+
+    def compose(self) -> ComposeResult:
+        yield Static(id="actions")
+
+    def on_mount(self) -> None:
+        box = self.query_one("#actions", Static)
+        box.styles.margin = (max(0, min(self.top, self.app.size.height - len(self.actions) - 6)), 0, 0, 4)
+        box.border_title = self.title_text
+        self._draw()
+
+    def _draw(self) -> None:
+        text = Text()
+        for i, (key, _, label_, ok) in enumerate(self.actions):
+            sel = i == self.index
+            text.append("▶ " if sel else "  ", style="bold")
+            text.append(f"{label_:<30}", style=("reverse " if sel else "") + ("bold" if ok else "grey50"))
+            text.append(f"{key:>6}\n", style="dim")
+        text.append("esc close", style="dim")
+        self.query_one("#actions", Static).update(text)
+
+    def action_move(self, delta: int) -> None:
+        self.index = (self.index + delta) % len(self.actions)
+        self._draw()
+
+    def action_choose(self) -> None:
+        self.dismiss(self.actions[self.index][1])
+
+    def on_key(self, event) -> None:
+        # Shortcut letters work inside the menu too (enter is handled by the binding above).
+        for key, action, _, _ in self.actions:
+            if event.key == key and key != "enter":
+                event.stop()
+                self.dismiss(action)
+                return
+
+
+class ConfirmScreen(ModalScreen[bool]):
+    DEFAULT_CSS = """
+    ConfirmScreen { align: center middle; background: $background 50%; }
+    #confirm { width: 64; height: auto; padding: 0 1; border: round $error; background: $surface; }
+    """
+    BINDINGS = [
+        Binding("y", "dismiss(True)", priority=True),
+        Binding("n,escape,q", "dismiss(False)", priority=True),
+    ]
+
+    def __init__(self, question: str, detail: str) -> None:
+        super().__init__()
+        self.question, self.detail = question, detail
+
+    def compose(self) -> ComposeResult:
+        yield Static(Text.assemble((self.question + "\n", "bold"), (self.detail + "\n\n", "dim"),
+                                   ("y", "bold"), " yes · ", ("n", "bold"), " no"), id="confirm")
 
 
 class MenuScreen(ModalScreen[None]):
