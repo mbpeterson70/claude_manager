@@ -65,6 +65,20 @@ def mark_checked(session: str) -> None:
             s["checked"] = True
 
 
+def mark_unseen(session: str) -> bool:
+    """Flag a finished session to come back to: done+checked -> done+unchecked.
+
+    Returns False if the session isn't in a done state (nothing to mark).
+    """
+    if not _path(session).exists():
+        return False
+    with edit(session) as s:
+        if s.get("status") != DONE:
+            return False
+        s["checked"] = False
+    return True
+
+
 def display_status(info: dict) -> str:
     """Collapse raw state into what the TUI colors by."""
     status = info.get("status")

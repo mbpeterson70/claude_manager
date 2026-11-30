@@ -1,4 +1,4 @@
-"""`claude-manager install` / `claude-manager uninstall`.
+"""`cm install` / `cm uninstall`.
 
 Idempotent setup of:
   * Claude Code hooks in ~/.claude/settings.json (each pointing at cm-hook)
@@ -155,7 +155,7 @@ def uninstall_tmux() -> None:
 # ---------------------------------------------------------------- entry
 
 def install() -> None:
-    cm_hook, manager = _exe("cm-hook"), _exe("claude-manager")
+    cm_hook, manager = _exe("cm-hook"), _exe("cm")
     install_claude_hooks(cm_hook)
     install_tmux(cm_hook, manager)
     print(

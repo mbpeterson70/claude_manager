@@ -19,17 +19,17 @@ Requires tmux ≥ 3.2, Python ≥ 3.11 and [uv](https://docs.astral.sh/uv/).
 
 ```bash
 uv tool install git+<repo-url>     # or: uv tool install -e .   from a checkout
-claude-manager install
+cm install
 ```
 
-`claude-manager install` is idempotent and:
+`cm install` is idempotent and:
 
 - adds hooks to `~/.claude/settings.json` that run `cm-hook` (backup saved once as
   `settings.json.bak-claude-manager`)
 - renders `claude_manager/tmux.conf.in` to `~/.config/claude-manager/tmux.conf` and adds a
   marked `source-file` block to your tmux config, then loads it into the running server.
 
-`claude-manager uninstall` reverses both.
+`cm uninstall` reverses both.
 
 ## Usage
 
@@ -47,6 +47,7 @@ named `cm` if it isn't already running).
 |----------------|---------------------------------------------------------------|
 | ↑ / ↓ (j / k)  | move                                                          |
 | enter / → / l  | switch to the session                                         |
+| u              | mark a finished session unseen (back to yellow) to revisit later |
 | n              | new session: pick a folder (fuzzy search, tab = tree), name it |
 | r              | resume: pick a folder, then one of its past Claude sessions   |
 | f              | fork the highlighted session into a new named session         |

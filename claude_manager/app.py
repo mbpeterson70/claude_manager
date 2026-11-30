@@ -1,4 +1,4 @@
-"""`claude-manager`: TUI listing Claude Code sessions running in tmux."""
+"""`cm`: TUI listing Claude Code sessions running in tmux."""
 
 from __future__ import annotations
 
@@ -153,6 +153,7 @@ class MainScreen(Screen):
         Binding("up,k", "move(-1)", "Up", priority=True),
         Binding("down,j", "move(1)", "Down", priority=True),
         Binding("enter,right,l", "enter_session", "Attach", priority=True),
+        Binding("u", "mark_unseen", "Mark unseen"),
         Binding("n", "new_session", "New"),
         Binding("r", "resume_session", "Resume"),
         Binding("f", "fork_session", "Fork"),
@@ -172,7 +173,7 @@ class MainScreen(Screen):
         yield scroll
         yield DetailPanel(int(self.cfg["preview_lines"]))
         yield Static(
-            "↑/↓ move · enter/→ attach · n new · r resume · f fork · q quit", id="help"
+            "↑/↓ move · enter/→ attach · u unseen · n new · r resume · f fork · q quit", id="help"
         )
 
     async def on_mount(self) -> None:
@@ -226,6 +227,17 @@ class MainScreen(Screen):
     def action_enter_session(self) -> None:
         if row := self.current_row():
             self.go_to(row.session_name)
+
+    def action_mark_unseen(self) -> None:
+        row = self.current_row()
+        if not row:
+            return
+        if state.mark_unseen(row.session_name):
+            row.set_info(state.load(row.session_name))
+            self._update_detail()
+        else:
+            short = row.session_name.removeprefix(state.SESSION_PREFIX)
+            self.notify(f"{short} isn't finished, so there's nothing to mark.", timeout=3)
 
     def go_to(self, session: str) -> None:
         state.mark_checked(session)
@@ -319,7 +331,7 @@ def main() -> None:
         if cmd in ("install", "uninstall"):
             getattr(install, cmd)()
             return
-        sys.exit("usage: claude-manager [install|uninstall]")
+        sys.exit("usage: cm [install|uninstall]")
 
     target = ManagerApp().run()
     if target:
