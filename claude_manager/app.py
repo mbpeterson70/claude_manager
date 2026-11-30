@@ -13,14 +13,15 @@ from textual import work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import VerticalScroll
-from textual.screen import Screen
+from textual.screen import ModalScreen, Screen
 from textual.widget import Widget
 from textual.widgets import Static
 
-from . import config, pickers, state, tmux
+from . import config, eta, pickers, prefs, procs, state, tmux
 
 COLORS = {
     "working": "dodger_blue1",
+    "background": "dodger_blue1",
     "waiting": "red1",
     "unchecked": "yellow1",
     "checked": "green3",
@@ -29,12 +30,35 @@ COLORS = {
 }
 LABELS = {
     "working": "working",
+    "background": "bg running",
     "waiting": "needs input",
     "unchecked": "done",
     "checked": "done ✓",
     "ended": "exited",
     "unknown": "no data",
 }
+
+
+def label(status: str, info: dict) -> str:
+    if status == "background":
+        return f"bg ×{info.get('bg_shells', 0)}"
+    return LABELS[status]
+
+
+def fmt_minutes(m: float) -> str:
+    m = int(round(m))
+    return f"{m}m" if m < 60 else f"{m // 60}h {m % 60:02d}m"
+
+
+def eta_left(info: dict) -> str | None:
+    """Countdown from the latest estimate, or None if there isn't one for the current request."""
+    minutes, at = info.get("eta_minutes"), info.get("eta_at")
+    if minutes is None or not at or (info.get("working_since") or 0) > at:
+        return None
+    left = minutes - (time.time() - at) / 60
+    if left >= 1:
+        return f"~{fmt_minutes(left)} left"
+    return "~<1m left" if left > -1 else f"over by {fmt_minutes(-left)}"
 
 
 def ago(ts: float | None) -> str:
@@ -94,7 +118,8 @@ class SessionRow(Widget):
         text.append("▶ " if self.selected else "  ", style="bold")
         text.append("● ", style=color)
         text.append(f"{self.session_name.removeprefix(state.SESSION_PREFIX):<28}", style=f"bold {color}")
-        text.append(f"{LABELS[status]:<12}", style=color)
+        text.append(f"{label(status, self.info):<12}", style=color)
+        text.append(f"{self.info.get('_eta') or '':<16}", style=color)
         ts = self.info.get("last_response_at")
         text.append(f"{ago(ts) + ' ago' if ts else '—':>12}", style="dim")
         return text
@@ -127,11 +152,13 @@ class DetailPanel(Widget):
             body = f"(working for {ago(self.info.get('working_since'))}; previous reply:)\n{reply}"
         else:
             body = reply
+        if self.info.get("_eta_detail"):
+            body = f"⏱ {self.info['_eta_detail']}\n\n{body}"
         width = (self.size.width or 80) - 6
         lines = head_wrapped(body, width, self.preview_lines)
         title = Text.assemble(
             (f" {self.session.removeprefix(state.SESSION_PREFIX)} ", f"bold {color}"),
-            (f"· {LABELS[status]} ", color),
+            (f"· {label(status, self.info)} ", color),
         )
         cwd = self.info.get("cwd")
         subtitle = Text(f" {pickers.short(cwd)} ", style="dim") if cwd else None
@@ -154,6 +181,8 @@ class MainScreen(Screen):
         Binding("down,j", "move(1)", "Down", priority=True),
         Binding("enter,right,l", "enter_session", "Attach", priority=True),
         Binding("u", "mark_unseen", "Mark unseen"),
+        Binding("t", "ask_eta", "Time estimate"),
+        Binding("m", "open_menu", "Menu"),
         Binding("n", "new_session", "New"),
         Binding("r", "resume_session", "Resume"),
         Binding("f", "fork_session", "Fork"),
@@ -164,20 +193,22 @@ class MainScreen(Screen):
         super().__init__()
         self.cfg = cfg
         self.rows: list[SessionRow] = []
-        self.index = 0
+        self.index = 0  # -1 = the Menu tab
+        self.eta_inflight: set[str] = set()
 
     def compose(self) -> ComposeResult:
-        yield Static("Claude sessions", id="title")
+        yield Static(id="title")
         scroll = VerticalScroll(id="list")
         scroll.can_focus = False
         yield scroll
         yield DetailPanel(int(self.cfg["preview_lines"]))
         yield Static(
-            "↑/↓ move · enter/→ attach · u unseen · n new · r resume · f fork · q quit", id="help"
+            "↑/↓ move · enter/→ attach · u unseen · t eta · n new · r resume · f fork · m menu · q quit", id="help"
         )
 
     async def on_mount(self) -> None:
         await self.refresh_sessions()
+        self._apply_selection()
         self.set_interval(1.0, self.refresh_sessions)
 
     # -------------------------------------------------- table
@@ -187,12 +218,18 @@ class MainScreen(Screen):
         state.prune(set(names))
         if names != [r.session_name for r in self.rows]:
             await self._rebuild(names)
+        table = procs.ProcTable()
         for row in self.rows:
-            row.set_info(state.load(row.session_name))
+            info = state.load(row.session_name)
+            info["bg_shells"] = table.background_shells(info.get("claude_pid"))
+            self._maybe_ask_eta(row.session_name, info)
+            info["_eta"], info["_eta_detail"] = self._eta_text(row.session_name, info)
+            row.set_info(info)
         self._update_detail()
 
     async def _rebuild(self, names: list[str], select: str | None = None) -> None:
-        current = select or (self.rows[self.index].session_name if self.rows else None)
+        row = self.current_row()
+        current = select or (row.session_name if row else None)
         container = self.query_one("#list", VerticalScroll)
         await container.remove_children()
         self.rows = [SessionRow(n) for n in names]
@@ -200,13 +237,18 @@ class MainScreen(Screen):
             await container.mount_all(self.rows)
         else:
             await container.mount(Static("No tmux sessions named claude-* (press n to start one)", id="empty"))
-        self.index = names.index(current) if current in names else min(self.index, max(0, len(names) - 1))
+        if current in names:
+            self.index = names.index(current)
+        elif self.index >= 0:
+            self.index = min(self.index, max(0, len(names) - 1))
         self._apply_selection()
 
     def _apply_selection(self) -> None:
+        tab = Text(" ☰ Menu ", style="reverse bold" if self.index == -1 else "bold")
+        self.query_one("#title", Static).update(Text.assemble(tab, "   Claude sessions"))
         for i, row in enumerate(self.rows):
             row.set_selected(i == self.index)
-        if self.rows:
+        if self.current_row():
             self.call_after_refresh(
                 self.query_one("#list", VerticalScroll).scroll_to_widget, self.rows[self.index]
             )
@@ -217,15 +259,19 @@ class MainScreen(Screen):
         self.query_one(DetailPanel).show(row.session_name if row else None, row.info if row else {})
 
     def current_row(self) -> SessionRow | None:
-        return self.rows[self.index] if self.rows else None
+        return self.rows[self.index] if 0 <= self.index < len(self.rows) else None
 
     def action_move(self, delta: int) -> None:
         if self.rows:
-            self.index = max(0, min(len(self.rows) - 1, self.index + delta))
-            self._apply_selection()
+            self.index = max(-1, min(len(self.rows) - 1, self.index + delta))
+        else:
+            self.index = -1
+        self._apply_selection()
 
     def action_enter_session(self) -> None:
-        if row := self.current_row():
+        if self.index == -1:
+            self.action_open_menu()
+        elif row := self.current_row():
             self.go_to(row.session_name)
 
     def action_mark_unseen(self) -> None:
@@ -238,6 +284,80 @@ class MainScreen(Screen):
         else:
             short = row.session_name.removeprefix(state.SESSION_PREFIX)
             self.notify(f"{short} isn't finished, so there's nothing to mark.", timeout=3)
+
+    def action_open_menu(self) -> None:
+        self.app.push_screen(MenuScreen(self.app.prefs), lambda _: self.call_later(self.refresh_sessions))
+
+    # -------------------------------------------------- time estimates
+
+    def _eta_enabled(self) -> bool:
+        return bool(self.app.prefs.get("eta_enabled"))
+
+    def _maybe_ask_eta(self, session: str, info: dict, force: bool = False) -> bool:
+        """Start an estimate request if one is due (or forced). Returns True if started."""
+        if session in self.eta_inflight or not (force or self._eta_enabled()):
+            return False
+        if state.display_status(info) not in (("working", "background", "waiting") if force else ("working", "background")):
+            return False
+        sid, cwd = info.get("session_id"), info.get("cwd")
+        if not sid or not cwd:
+            return False
+        now = time.time()
+        since = info.get("working_since") or now
+        if not force:
+            last = info.get("eta_asked_at")
+            if last and last >= since:
+                if now - last < float(self.cfg["eta_interval_minutes"]) * 60:
+                    return False
+            elif now - since < float(self.cfg["eta_first_after_seconds"]):
+                return False
+        self.eta_inflight.add(session)
+        self.run_worker(self._run_eta(session, sid, cwd, since), group="eta")
+        return True
+
+    async def _run_eta(self, session: str, sid: str, cwd: str, since: float) -> None:
+        try:
+            with state.edit(session) as s:
+                s["eta_asked_at"] = time.time()
+            result = await eta.ask(sid, cwd, since)
+            if tmux.session_exists(session):
+                with state.edit(session) as s:
+                    s.update(result)
+                    if result.get("eta_minutes") is not None:
+                        s["eta_at"] = time.time()
+        finally:
+            self.eta_inflight.discard(session)
+
+    def _eta_text(self, session: str, info: dict) -> tuple[str | None, str | None]:
+        """(short text for the row, longer line for the detail panel)."""
+        if not self._eta_enabled() or state.display_status(info) not in ("working", "background", "waiting"):
+            return None, None
+        asking = session in self.eta_inflight
+        if left := eta_left(info):
+            detail = f"{left} · {info.get('eta_reason') or ''} (estimated {ago(info.get('eta_at'))} ago)"
+            return left + (" …" if asking else ""), detail + (" · re-asking…" if asking else "")
+        if asking:
+            return "asking…", "Asking Claude for a time estimate…"
+        since = info.get("working_since") or 0
+        if info.get("eta_error") and (info.get("eta_asked_at") or 0) >= since:
+            return "eta ?", f"Couldn't get an estimate: {info['eta_error']}"
+        return None, None
+
+    def action_ask_eta(self) -> None:
+        row = self.current_row()
+        if not row:
+            return
+        short = row.session_name.removeprefix(state.SESSION_PREFIX)
+        if not self._eta_enabled():
+            self.notify("Time estimates are off (press m to turn them on).", timeout=3)
+        elif row.session_name in self.eta_inflight:
+            self.notify(f"Already asking {short}…", timeout=3)
+        elif not self._maybe_ask_eta(row.session_name, row.info, force=True):
+            self.notify(f"{short} isn't working on anything to estimate.", timeout=3)
+        else:
+            row.info["_eta"], row.info["_eta_detail"] = self._eta_text(row.session_name, row.info)
+            row.refresh()
+            self._update_detail()
 
     def go_to(self, session: str) -> None:
         state.mark_checked(session)
@@ -312,12 +432,68 @@ class MainScreen(Screen):
         self.go_to(session)
 
 
+class MenuScreen(ModalScreen[None]):
+    """Drop-down settings menu. Each entry in prefs.TOGGLES is an on/off option."""
+
+    DEFAULT_CSS = """
+    MenuScreen { align: left top; background: $background 40%; }
+    #menu { width: 72; height: auto; margin: 1 0 0 1; padding: 0 1;
+            border: round $accent; background: $surface; }
+    """
+    BINDINGS = [
+        Binding("up,k", "move(-1)", priority=True),
+        Binding("down,j", "move(1)", priority=True),
+        Binding("enter,space,right,l", "toggle", priority=True),
+        Binding("escape,m,q,left,h", "close", priority=True),
+    ]
+
+    def __init__(self, current: dict) -> None:
+        super().__init__()
+        self.current = current
+        self.keys = list(prefs.TOGGLES)
+        self.index = 0
+
+    def compose(self) -> ComposeResult:
+        yield Static(id="menu")
+
+    def on_mount(self) -> None:
+        self._draw()
+
+    def _draw(self) -> None:
+        text = Text("Menu\n", style="bold")
+        for i, key in enumerate(self.keys):
+            _, name, desc = prefs.TOGGLES[key]
+            on = bool(self.current.get(key))
+            sel = i == self.index
+            text.append("▶ " if sel else "  ", style="bold")
+            text.append("[x] " if on else "[ ] ", style="green3" if on else "grey50")
+            text.append(f"{name:<24}", style="bold reverse" if sel else "bold")
+            text.append("on\n" if on else "off\n", style="green3" if on else "grey50")
+            text.append(f"    {desc}\n", style="dim")
+        text.append("\nenter toggle · esc close", style="dim")
+        self.query_one("#menu", Static).update(text)
+
+    def action_move(self, delta: int) -> None:
+        self.index = max(0, min(len(self.keys) - 1, self.index + delta))
+        self._draw()
+
+    def action_toggle(self) -> None:
+        key = self.keys[self.index]
+        self.current[key] = not self.current.get(key)
+        prefs.save(self.current)
+        self._draw()
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
 class ManagerApp(App):
     TITLE = "claude-manager"
 
     def __init__(self) -> None:
         super().__init__()
         self.cfg = config.load()
+        self.prefs = prefs.load()
 
     def on_mount(self) -> None:
         self.push_screen(MainScreen(self.cfg))

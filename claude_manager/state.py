@@ -82,6 +82,8 @@ def mark_unseen(session: str) -> bool:
 def display_status(info: dict) -> str:
     """Collapse raw state into what the TUI colors by."""
     status = info.get("status")
+    if status == DONE and info.get("bg_shells"):
+        return "background"  # turn ended but background shells are still running
     if status == DONE:
         return "checked" if info.get("checked") else "unchecked"
     if status in (WORKING, WAITING, ENDED):

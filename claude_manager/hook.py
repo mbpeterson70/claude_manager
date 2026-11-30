@@ -16,7 +16,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import state, tmux
+from . import procs, state, tmux
 
 WAITING_NOTIFICATIONS = {"permission_prompt", "elicitation_dialog"}
 TRANSCRIPT_TAIL_BYTES = 512 * 1024
@@ -90,6 +90,8 @@ def handle_claude_event(event: dict, session: str) -> None:
 
     # Remember where/which Claude session this is (used by fork). Only on events that write anyway.
     ident = {k: event[k] for k in ("session_id", "cwd") if event.get(k)}
+    if name in ("SessionStart", "UserPromptSubmit", "Stop") and (pid := procs.own_claude_pid()):
+        ident["claude_pid"] = pid  # lets the TUI spot background shells after Stop
 
     if name == "SessionStart":
         if event.get("source") == "compact":

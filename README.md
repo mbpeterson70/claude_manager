@@ -48,6 +48,8 @@ named `cm` if it isn't already running).
 | ↑ / ↓ (j / k)  | move                                                          |
 | enter / → / l  | switch to the session                                         |
 | u              | mark a finished session unseen (back to yellow) to revisit later |
+| t              | ask the highlighted session for a time estimate now           |
+| m (or ↑ to ☰ Menu) | settings menu (e.g. turn time estimates on/off)           |
 | n              | new session: pick a folder (fuzzy search, tab = tree), name it |
 | r              | resume: pick a folder, then one of its past Claude sessions   |
 | f              | fork the highlighted session into a new named session         |
@@ -65,6 +67,8 @@ Optional, `~/.config/claude-manager/config.toml`:
 preview_lines = 10      # lines from the start of the latest reply shown in the bottom panel
 search_roots = ["~"]    # folders the n/r picker scans
 search_depth = 4        # how deep below each root
+eta_interval_minutes = 5      # re-ask working sessions for a time estimate this often
+eta_first_after_seconds = 60  # first ask once a request has been running this long
 ```
 
 ## How it works
@@ -74,6 +78,18 @@ search_depth = 4        # how deep below each root
 `~/.claude/manager/state/`. Sessions Claude Code has moved into its background daemon
 (which run outside tmux) are matched by Claude session name: `<name>` → `claude-<name>`. tmux hooks call `cm-hook --checked <session>` when you look at a
 session. The TUI polls tmux and those files once a second.
+
+### Time estimates
+
+For sessions that are working (or waiting on background shells), the manager periodically runs
+`claude -p --resume <id> --fork-session --no-session-persistence` and asks how long is left. The
+fork reads the transcript, answers once and saves nothing, so the live session is never touched.
+Each ask costs roughly $0.02–0.10 depending on conversation length (mostly cached reads). The row
+shows a countdown from the latest answer. Toggle it in the menu (saved to
+`~/.config/claude-manager/prefs.json`). Estimates are Claude's guesses: decent for long jobs with
+visible progress, loose for open-ended work.
+
+A finished session whose background shells are still running shows blue `bg ×N`.
 
 Known gap: pressing Esc to interrupt Claude doesn't fire a hook, so the session stays blue until
 the next prompt.

@@ -11,6 +11,8 @@ DEFAULTS = {
     "preview_lines": 10,  # lines from the start of the latest reply shown in the bottom panel
     "search_roots": ["~"],  # where the directory picker looks for folders
     "search_depth": 4,  # how deep below each root to scan
+    "eta_interval_minutes": 5,  # how often to re-ask a working session for a time estimate
+    "eta_first_after_seconds": 60,  # skip short requests: first ask once working this long
 }
 
 
