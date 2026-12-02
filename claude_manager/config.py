@@ -13,6 +13,7 @@ DEFAULTS = {
     "search_depth": 4,  # how deep below each root to scan
     "eta_interval_minutes": 5,  # how often to re-ask a working session for a time estimate
     "eta_first_after_seconds": 60,  # skip short requests: first ask once working this long
+    "recent_limit": 15,  # how many not-running sessions the Recent section lists
 }
 
 

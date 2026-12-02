@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 import textwrap
 import time
@@ -18,7 +19,7 @@ from textual.screen import ModalScreen, Screen
 from textual.widget import Widget
 from textual.widgets import Static
 
-from . import config, eta, pickers, pins, prefs, procs, state, tmux
+from . import config, eta, pickers, pins, prefs, procs, projects, state, tmux
 
 COLORS = {
     "working": "dodger_blue1",
@@ -126,6 +127,98 @@ class SessionRow(Widget):
         return text
 
 
+SORTS = {"name": "name", "used": "last used"}
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+class SortBar(Widget):
+    """Selectable row under the Menu tab: ←/→ picks how every section is ordered."""
+
+    DEFAULT_CSS = """
+    SortBar { height: 1; padding: 0 1; }
+    SortBar.-selected { background: $boost; }
+    """
+
+    def __init__(self, sort: str) -> None:
+        super().__init__()
+        self.sort = sort
+        self.selected = False
+
+    def set_selected(self, selected: bool) -> None:
+        self.selected = selected
+        self.set_class(selected, "-selected")
+        self.refresh()
+
+    def render(self):
+        text = Text(no_wrap=True, overflow="ellipsis")
+        text.append("▶ " if self.selected else "  ", style="bold")
+        text.append("Sort by  ", style="dim")
+        if self.selected:
+            text.append("← ", style="bold")
+        for key, name in SORTS.items():
+            on = key == self.sort
+            text.append(f" {name} ", style="reverse bold" if on else "dim")
+            text.append(" ")
+        if self.selected:
+            text.append("→", style="bold")
+        return text
+
+
+class RecentHeader(Widget):
+    """Selectable divider that expands/collapses the Recent (not running) list."""
+
+    DEFAULT_CSS = """
+    RecentHeader { height: 1; padding: 0 1; margin-top: 1; }
+    RecentHeader.-selected { background: $boost; }
+    """
+
+    def __init__(self, count: int, expanded: bool) -> None:
+        super().__init__()
+        self.count, self.expanded = count, expanded
+        self.selected = False
+
+    def set_selected(self, selected: bool) -> None:
+        self.selected = selected
+        self.set_class(selected, "-selected")
+        self.refresh()
+
+    def render(self):
+        text = Text(no_wrap=True, overflow="ellipsis")
+        text.append("▶ " if self.selected else "  ", style="bold")
+        text.append(("▾ " if self.expanded else "▸ ") + f"Recent sessions ({self.count})", style="bold")
+        text.append("  not running ", style="dim")
+        text.append("─" * max(0, self.size.width - text.cell_len - 2), style="grey50")
+        return text
+
+
+class RecentRow(Widget):
+    DEFAULT_CSS = """
+    RecentRow { height: 1; padding: 0 1; }
+    RecentRow.-selected { background: $boost; }
+    """
+
+    def __init__(self, recent: projects.RecentSession) -> None:
+        super().__init__()
+        self.recent = recent
+        self.selected = False
+
+    def set_selected(self, selected: bool) -> None:
+        self.selected = selected
+        self.set_class(selected, "-selected")
+        self.refresh()
+
+    def render(self):
+        r = self.recent
+        text = Text(no_wrap=True, overflow="ellipsis")
+        text.append("▶ " if self.selected else "  ", style="bold")
+        text.append("○ ", style="grey50")
+        text.append(f"{r.title[:27]:<28}", style="bold" if r.named else "italic")
+        text.append(f"{pickers.short(r.cwd or '?')[-26:]:<28}", style="dim")
+        ts = projects.last_used(r)
+        text.append(f"used {ago(ts) + ' ago' if ts else '—'}", style="dim")
+        return text
+
+
 class DetailPanel(Widget):
     """Start of the highlighted session's latest reply, shown under the table."""
 
@@ -136,12 +229,35 @@ class DetailPanel(Widget):
         self.preview_lines = preview_lines
         self.session: str | None = None
         self.info: dict = {}
+        self.recent: projects.RecentSession | None = None
+        self.hint: str | None = None
 
     def show(self, session: str | None, info: dict) -> None:
-        self.session, self.info = session, info
+        self.session, self.info, self.recent, self.hint = session, info, None, None
         self.refresh(layout=True)
 
+    def show_recent(self, recent: projects.RecentSession | None, hint: str | None = None) -> None:
+        self.session, self.info, self.recent, self.hint = None, {}, recent, hint
+        self.refresh(layout=True)
+
+    def _render_recent(self):
+        r = self.recent
+        times = (f"last prompt {ago(r.last_prompt_at) + ' ago' if r.last_prompt_at else 'unknown'} · "
+                 f"last attached {ago(r.last_attached_at) + ' ago' if r.last_attached_at else 'unknown'}")
+        body = f"{times}\nenter resume · f fork\n\n{r.last_reply or '(no reply recorded)'}"
+        lines = head_wrapped(body, (self.size.width or 80) - 6, self.preview_lines)
+        return Panel(
+            Text("\n".join(lines), style="grey70"),
+            title=Text(f" {r.title[:60]} · not running ", style="bold"), title_align="left",
+            subtitle=Text(f" {pickers.short(r.cwd or '?')} ", style="dim"), subtitle_align="right",
+            border_style="grey50", padding=(0, 1),
+        )
+
     def render(self):
+        if self.recent:
+            return self._render_recent()
+        if self.hint:
+            return Text(self.hint, style="dim")
         if not self.session:
             return Text("")
         status = state.display_status(self.info)
@@ -155,6 +271,10 @@ class DetailPanel(Widget):
             body = reply
         if self.info.get("_eta_detail"):
             body = f"⏱ {self.info['_eta_detail']}\n\n{body}"
+        if status in ("checked", "unchecked") and self.info.get("bg_untracked"):
+            n = self.info["bg_untracked"]
+            body = (f"(+{n} leftover shell{'s' if n > 1 else ''} Claude isn't tracking still running; "
+                    "not counted as work)\n\n" + body)
         width = (self.size.width or 80) - 6
         lines = head_wrapped(body, width, self.preview_lines)
         title = Text.assemble(
@@ -191,14 +311,21 @@ class MainScreen(Screen):
         Binding("n", "new_session", "New"),
         Binding("r", "resume_session", "Resume"),
         Binding("f", "fork_session", "Fork"),
+        Binding("left,h", "left", "Left", priority=True),
         Binding("q,ctrl+c", "app.quit", "Quit", priority=True),
     ]
 
     def __init__(self, cfg: dict) -> None:
         super().__init__()
         self.cfg = cfg
-        self.rows: list[SessionRow] = []
-        self.index = 0  # -1 = the Menu tab
+        self.rows: list[SessionRow] = []  # running sessions
+        self.items: list[Widget] = []  # everything selectable, in screen order (index points here)
+        self.recent_all: list[projects.RecentSession] = []
+        self.recent_header: RecentHeader | None = None
+        self.sort_bar: SortBar | None = None
+        self.recent_rows: list[RecentRow] = []
+        self.live_ids: set[str] = set()
+        self.index = 1  # -1 = the Menu tab, 0 = the sort bar; start on the first session
         self.eta_inflight: set[str] = set()
         self.shown_layout: tuple = ()  # (ordered names, number pinned) currently on screen
 
@@ -216,81 +343,192 @@ class MainScreen(Screen):
         await self.refresh_sessions()
         self._apply_selection()
         self.set_interval(1.0, self.refresh_sessions)
+        self.load_recent()
+        self.set_interval(30.0, self.load_recent)
 
     # -------------------------------------------------- table
 
     async def refresh_sessions(self) -> None:
         names = tmux.list_claude_sessions()
         state.prune(set(names))
+        self.live_ids = {sid for n in names if (sid := state.load(n).get("session_id"))}
         if self._layout(names) != self.shown_layout:
             await self._rebuild(names)
+        for r in self.recent_rows:
+            r.refresh()  # "prompted 3m ago" ticks
         table = procs.ProcTable()
         for row in self.rows:
             info = state.load(row.session_name)
-            info["bg_shells"] = table.background_shells(info.get("claude_pid"))
+            info["bg_shells"], info["bg_untracked"] = table.background_shells(
+                info.get("claude_pid"), info.get("bg_tasks")
+            )
             self._maybe_ask_eta(row.session_name, info)
             info["_eta"], info["_eta_detail"] = self._eta_text(row.session_name, info)
             row.set_info(info)
         self._update_detail()
 
-    @staticmethod
-    def _layout(names: list[str]) -> tuple:
+    # ---- recent (not running) sessions
+
+    @work(thread=True, exclusive=True, group="recent")
+    def load_recent(self) -> None:
+        running = set(self.live_ids)
+        table = procs.ProcTable()
+        for pid, args in table.args.items():
+            if table.is_claude(pid):
+                running.update(UUID_RE.findall(args))  # e.g. `claude --resume <id>` outside tmux
+        found = projects.recent_sessions(running, int(self.cfg["recent_limit"]))
+        self.app.call_from_thread(setattr, self, "recent_all", found)
+
+    def _sort(self) -> str:
+        return "used" if self.app.prefs.get("sort") == "used" else "name"
+
+    def _recent_expanded(self) -> bool:
+        return bool(self.app.prefs.get("recent_expanded"))
+
+    def recent_shown(self) -> list[projects.RecentSession]:
+        live = [r for r in self.recent_all if r.session_id not in self.live_ids]
+        return projects.sort_recent(live, self._sort(), int(self.cfg["recent_limit"]))
+
+    # ---- layout
+
+    def _layout(self, names: list[str]) -> tuple:
+        if self._sort() == "used":
+            def used(n: str) -> float:
+                s = state.load(n)
+                return max(s.get("working_since") or 0, s.get("last_attached_at") or 0)
+            names = sorted(names, key=used, reverse=True)
         pinned = pins.load()
         top = [n for n in names if n in pinned]
-        return tuple(top + [n for n in names if n not in pinned]), len(top)
+        recent = tuple(r.session_id for r in self.recent_shown())
+        return (tuple(top + [n for n in names if n not in pinned]), len(top),
+                recent, self._recent_expanded(), self._sort())
+
+    @staticmethod
+    def _key(item: Widget | None) -> str | None:
+        if isinstance(item, SessionRow):
+            return item.session_name
+        if isinstance(item, RecentHeader):
+            return "@recent"
+        if isinstance(item, SortBar):
+            return "@sort"
+        if isinstance(item, RecentRow):
+            return "@r:" + item.recent.session_id
+        return None
 
     async def _rebuild(self, names: list[str], select: str | None = None) -> None:
-        row = self.current_row()
-        current = select or (row.session_name if row else None)
+        current = select or self._key(self.current_item())
         self.shown_layout = self._layout(names)
         names, n_pinned = list(self.shown_layout[0]), self.shown_layout[1]
         container = self.query_one("#list", VerticalScroll)
         await container.remove_children()
         self.rows = [SessionRow(n) for n in names]
+        self.sort_bar = SortBar(self._sort())
         widgets: list[Widget] = list(self.rows)
         if n_pinned:
             widgets.insert(0, Static(Rule("Pinned", align="left", style="grey50"), classes="section"))
             widgets.insert(n_pinned + 1, Static(Rule("Other sessions", align="left", style="grey50"), classes="section"))
-        if widgets:
-            await container.mount_all(widgets)
-        else:
-            await container.mount(Static("No tmux sessions named claude-* (press n to start one)", id="empty"))
-        if current in names:
-            self.index = names.index(current)
+        if not self.rows:
+            widgets.append(Static("No tmux sessions named claude-* (press n to start one)", id="empty"))
+        recent = self.recent_shown()
+        self.recent_header = RecentHeader(len(recent), self._recent_expanded())
+        self.recent_rows = [RecentRow(r) for r in recent] if self._recent_expanded() else []
+        widgets = [self.sort_bar, *widgets, self.recent_header, *self.recent_rows]
+        await container.mount_all(widgets)
+        self.items = [self.sort_bar, *self.rows, self.recent_header, *self.recent_rows]
+        keys = [self._key(i) for i in self.items]
+        if current in keys:
+            self.index = keys.index(current)
         elif self.index >= 0:
-            self.index = min(self.index, max(0, len(names) - 1))
+            self.index = min(self.index, len(self.items) - 1)
         self._apply_selection()
 
     def _apply_selection(self) -> None:
         tab = Text(" ☰ Menu ", style="reverse bold" if self.index == -1 else "bold")
         self.query_one("#title", Static).update(Text.assemble(tab, "   Claude sessions"))
-        for i, row in enumerate(self.rows):
-            row.set_selected(i == self.index)
-        if self.current_row():
-            self.call_after_refresh(
-                self.query_one("#list", VerticalScroll).scroll_to_widget, self.rows[self.index]
-            )
+        for i, item in enumerate(self.items):
+            item.set_selected(i == self.index)
+        if item := self.current_item():
+            self.call_after_refresh(self.query_one("#list", VerticalScroll).scroll_to_widget, item)
         self._update_detail()
 
     def _update_detail(self) -> None:
-        row = self.current_row()
-        self.query_one(DetailPanel).show(row.session_name if row else None, row.info if row else {})
+        panel = self.query_one(DetailPanel)
+        item = self.current_item()
+        if isinstance(item, RecentRow):
+            panel.show_recent(item.recent)
+        elif isinstance(item, RecentHeader):
+            panel.show_recent(None, "Sessions that aren't running. enter/→ show or hide · "
+                                    "enter on one resumes it")
+        elif isinstance(item, SortBar):
+            panel.show_recent(None, "←/→ sort every section by name or by last used "
+                                    "(your last prompt or attach)")
+        else:
+            row = self.current_row()
+            panel.show(row.session_name if row else None, row.info if row else {})
+
+    def current_item(self) -> Widget | None:
+        return self.items[self.index] if 0 <= self.index < len(self.items) else None
 
     def current_row(self) -> SessionRow | None:
-        return self.rows[self.index] if 0 <= self.index < len(self.rows) else None
+        item = self.current_item()
+        return item if isinstance(item, SessionRow) else None
 
     def action_move(self, delta: int) -> None:
-        if self.rows:
-            self.index = max(-1, min(len(self.rows) - 1, self.index + delta))
-        else:
-            self.index = -1
+        self.index = max(-1, min(len(self.items) - 1, self.index + delta))
         self._apply_selection()
 
     def action_enter_session(self) -> None:
+        item = self.current_item()
         if self.index == -1:
             self.action_open_menu()
+        elif isinstance(item, SortBar):
+            self.call_later(self.cycle_sort, 1)
+        elif isinstance(item, RecentHeader):
+            self.call_later(self.toggle_recent)
+        elif isinstance(item, RecentRow):
+            self.action_resume_recent()
         elif row := self.current_row():
             self.go_to(row.session_name)
+
+    async def toggle_recent(self) -> None:
+        self.app.prefs["recent_expanded"] = not self._recent_expanded()
+        prefs.save(self.app.prefs)
+        await self._rebuild(tmux.list_claude_sessions(), select="@recent")
+
+    async def cycle_sort(self, step: int) -> None:
+        keys = list(SORTS)
+        self.app.prefs["sort"] = keys[(keys.index(self._sort()) + step) % len(keys)]
+        prefs.save(self.app.prefs)
+        await self._rebuild(tmux.list_claude_sessions(), select="@sort")
+
+    def action_left(self) -> None:
+        if isinstance(self.current_item(), SortBar):
+            self.call_later(self.cycle_sort, -1)
+
+    @work(exclusive=True, group="recent-launch")
+    async def action_resume_recent(self, fork: bool = False) -> None:
+        item = self.current_item()
+        if not isinstance(item, RecentRow):
+            return
+        r = item.recent
+        if not r.cwd or not os.path.isdir(r.cwd):
+            self.notify(f"Its folder {r.cwd or '(unknown)'} no longer exists.", severity="error")
+            return
+        base = (r.tmux_name.removeprefix(state.SESSION_PREFIX) if r.tmux_name else None) or \
+            (r.title if r.named else os.path.basename(r.cwd))
+        base = re.sub(r"[^A-Za-z0-9_-]+", "-", base).strip("-")[:40] or "session"
+        verb = "Fork" if fork else "Resume"
+        name = await self.app.push_screen_wait(pickers.NamePrompt(
+            f"{verb} {r.title[:40]}: name the tmux session",
+            default=f"{base}-fork" if fork else base, detail=f"in {pickers.short(r.cwd)}",
+        ))
+        if not name:
+            return
+        cmd = ["claude", "--resume", r.session_id]
+        if fork:
+            cmd += ["--fork-session", "--name", name]
+        await self.launch(name, r.cwd, cmd)
+        self.load_recent()
 
     def action_mark_unseen(self) -> None:
         row = self.current_row()
@@ -334,6 +572,24 @@ class MainScreen(Screen):
     def action_open_actions(self) -> None:
         if self.index == -1:
             self.action_open_menu()
+            return
+        item = self.current_item()
+        if isinstance(item, SortBar):
+            self.call_later(self.cycle_sort, 1)
+            return
+        if isinstance(item, RecentHeader):
+            self.call_later(self.toggle_recent)
+            return
+        if isinstance(item, RecentRow):
+            actions = [
+                ("enter", "resume_recent", "Resume in a new tmux session", True),
+                ("f", "fork_session", "Fork into a new session", True),
+            ]
+            top = item.region.y + 1 if item.region.height else 2
+            self.app.push_screen(
+                ActionMenu(item.recent.title[:36], actions, top),
+                lambda action: action and self.call_later(self.run_action, action),
+            )
             return
         row = self.current_row()
         if not row:
@@ -474,6 +730,9 @@ class MainScreen(Screen):
 
     @work(exclusive=True)
     async def action_fork_session(self) -> None:
+        if isinstance(self.current_item(), RecentRow):
+            self.action_resume_recent(fork=True)
+            return
         row = self.current_row()
         if not row:
             return

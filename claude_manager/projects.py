@@ -144,3 +144,99 @@ def _user_text(line: str) -> str | None:
     if not isinstance(content, str) or not content.strip() or content.lstrip().startswith("<"):
         return None
     return " ".join(content.split())[:80]
+
+
+# ------------------------------------------------------------------ recent (not running) sessions
+
+@dataclass
+class RecentSession:
+    session_id: str
+    title: str  # custom name > tmux name it last ran under > first prompt
+    named: bool
+    cwd: str | None
+    tmux_name: str | None  # e.g. "claude-foo", if the manager has seen it
+    last_prompt_at: float | None
+    last_attached_at: float | None
+    last_reply: str
+
+
+def _iso(ts: str | None) -> float | None:
+    from datetime import datetime
+
+    try:
+        return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp() if ts else None
+    except ValueError:
+        return None
+
+
+def _scan(transcript: Path) -> tuple[str | None, str | None, float | None]:
+    """(custom title, first prompt, time of last real prompt) from one transcript."""
+    title = first = None
+    last_at = None
+    try:
+        with open(transcript, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if '"custom-title"' in line:
+                    try:
+                        title = json.loads(line).get("customTitle") or title
+                    except ValueError:
+                        pass
+                elif '"type":"user"' in line and (text := _user_text(line)):
+                    first = first or text
+                    try:
+                        last_at = _iso(json.loads(line).get("timestamp")) or last_at
+                    except ValueError:
+                        pass
+    except OSError:
+        pass
+    return title, first, last_at
+
+
+def recent_sessions(exclude_ids: set[str], limit: int = 15) -> list[RecentSession]:
+    """Most recently active Claude sessions that aren't running, newest activity first."""
+    from . import history  # (history imports state, which is fine; avoid import at module load)
+    from .hook import last_assistant_text
+
+    hist = history.load()
+    candidates = []
+    for t in PROJECTS.glob("*/*.jsonl") if PROJECTS.is_dir() else []:
+        if t.stem in exclude_ids:
+            continue
+        h = hist.get(t.stem, {})
+        try:
+            mtime = t.stat().st_mtime
+        except OSError:
+            continue
+        candidates.append((max(mtime, h.get("last_attached_at") or 0), t, h))
+    candidates.sort(key=lambda c: c[0], reverse=True)
+
+    out: list[RecentSession] = []
+    for _, t, h in candidates:
+        title, first, last_prompt = _scan(t)
+        if not (title or first):
+            continue  # empty / aborted session
+        tmux_name = h.get("tmux")
+        short_tmux = tmux_name.removeprefix("claude-") if tmux_name else None
+        out.append(RecentSession(
+            session_id=t.stem,
+            title=title or short_tmux or first or "",
+            named=bool(title or short_tmux),
+            cwd=h.get("cwd") or _cwd_of(t),
+            tmux_name=tmux_name,
+            last_prompt_at=h.get("last_prompt_at") or last_prompt,
+            last_attached_at=h.get("last_attached_at"),
+            last_reply=last_assistant_text(str(t)),
+        ))
+        if len(out) >= limit * 2:  # extra so the other sort order still has enough
+            break
+    return out
+
+
+def last_used(s: RecentSession) -> float:
+    return max(s.last_prompt_at or 0, s.last_attached_at or 0)
+
+
+def sort_recent(sessions: list[RecentSession], by: str, limit: int) -> list[RecentSession]:
+    """The `limit` most recently used, ordered by last use or by name."""
+    top = sorted(sessions, key=last_used, reverse=True)[:limit]
+    return sorted(top, key=lambda s: s.title.lower()) if by == "name" else top

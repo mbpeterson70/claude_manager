@@ -50,6 +50,7 @@ named `cm` if it isn't already running).
 | → / l          | action menu for the highlighted session (all the keys below)  |
 | p              | pin / unpin (pinned sessions are listed first, under "Pinned") |
 | d              | close the session (kills its tmux session; asks first)        |
+| ← / → on Sort  | sort every section by name or last used (prompt or attach)    |
 | u              | mark a finished session unseen (back to yellow) to revisit later |
 | t              | ask the highlighted session for a time estimate now           |
 | m (or ↑ to ☰ Menu) | settings menu (e.g. turn time estimates on/off)           |
@@ -72,6 +73,7 @@ search_roots = ["~"]    # folders the n/r picker scans
 search_depth = 4        # how deep below each root
 eta_interval_minutes = 5      # re-ask working sessions for a time estimate this often
 eta_first_after_seconds = 60  # first ask once a request has been running this long
+recent_limit = 15             # how many not-running sessions the Recent section lists
 ```
 
 ## How it works
@@ -81,6 +83,15 @@ eta_first_after_seconds = 60  # first ask once a request has been running this l
 `~/.claude/manager/state/`. Sessions Claude Code has moved into its background daemon
 (which run outside tmux) are matched by Claude session name: `<name>` → `claude-<name>`. tmux hooks call `cm-hook --checked <session>` when you look at a
 session. The TUI polls tmux and those files once a second.
+
+### Recent sessions
+
+Below the running sessions, **▸ Recent sessions** (enter to expand) lists Claude sessions that
+aren't running, from every project under `~/.claude/projects`. Enter on one resumes it in a new
+`claude-<name>` tmux session; `f` forks it. It shows the `recent_limit` most recently used, ordered by the sort bar. Prompt
+and attach times are recorded in `~/.claude/manager/history.json`, which outlives the per-session
+state files; sessions from before that existed fall back to their transcript's timestamps (and
+have no attach time).
 
 ### Time estimates
 
@@ -92,7 +103,12 @@ shows a countdown from the latest answer. Toggle it in the menu (saved to
 `~/.config/claude-manager/prefs.json`). Estimates are Claude's guesses: decent for long jobs with
 visible progress, loose for open-ended work.
 
-A finished session whose background shells are still running shows blue `bg ×N`.
+A finished session that Claude is still waiting on background tasks for shows blue `bg ×N`.
+Only *tracked* tasks count: at each `Stop` the hook reads (incrementally) which background tasks
+were launched and never got a `<task-notification>`, and on Linux each live shell is matched to
+its task through its output file (`/proc/<pid>/fd/1` → `tasks/<id>.output`). Leftover processes
+Claude isn't tracking (e.g. `cmd &` / `nohup` children) are mentioned in the detail panel but
+don't keep the session blue.
 
 Known gap: pressing Esc to interrupt Claude doesn't fire a hook, so the session stays blue until
 the next prompt.

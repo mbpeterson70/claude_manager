@@ -16,7 +16,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import procs, state, tmux
+from . import history, procs, state, tmux
 
 WAITING_NOTIFICATIONS = {"permission_prompt", "elicitation_dialog"}
 TRANSCRIPT_TAIL_BYTES = 512 * 1024
@@ -106,6 +106,7 @@ def handle_claude_event(event: dict, session: str) -> None:
             s.update(
                 status=state.WORKING, checked=True, waiting_message=None, working_since=now, **ident
             )
+        history.record(event.get("session_id"), tmux=session, cwd=event.get("cwd"), last_prompt_at=now)
 
     elif name == "PreToolUse":
         # Configured only for AskUserQuestion: Claude is about to block on the user.
@@ -131,7 +132,9 @@ def handle_claude_event(event: dict, session: str) -> None:
         )
         checked = tmux.has_focused_client(session)
         with state.edit(session) as s:
+            tasks, s["bg_scan"] = procs.outstanding_tasks(event.get("transcript_path"), s.get("bg_scan"))
             s.update(
+                bg_tasks=tasks,  # tracked background tasks still running (Claude will be woken)
                 status=state.DONE,
                 checked=checked,
                 waiting_message=None,

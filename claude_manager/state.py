@@ -63,6 +63,11 @@ def mark_checked(session: str) -> None:
     with edit(session) as s:
         if s.get("status") == DONE:
             s["checked"] = True
+        s["last_attached_at"] = time.time()
+        sid, cwd = s.get("session_id"), s.get("cwd")
+    from . import history  # (history imports state)
+
+    history.record(sid, tmux=session, cwd=cwd, last_attached_at=time.time())
 
 
 def mark_unseen(session: str) -> bool:
