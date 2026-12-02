@@ -18,7 +18,7 @@ the highlighted session's most recent reply.
 Requires tmux ≥ 3.2, Python ≥ 3.11 and [uv](https://docs.astral.sh/uv/).
 
 ```bash
-uv tool install git+<repo-url>     # or: uv tool install -e .   from a checkout
+uv tool install git+https://github.com/mbpeterson70/claude_manager.git   # or: uv tool install -e .   from a checkout
 cm install
 ```
 
@@ -112,3 +112,7 @@ don't keep the session blue.
 
 Known gap: pressing Esc to interrupt Claude doesn't fire a hook, so the session stays blue until
 the next prompt.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
