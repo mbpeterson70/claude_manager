@@ -2,6 +2,8 @@
 
 A small TUI for keeping an eye on Claude Code sessions running in tmux.
 
+> An independent community tool for Claude Code. Not affiliated with or endorsed by Anthropic.
+
 Each `claude-<name>` tmux session gets a row; the panel underneath shows the start of
 the highlighted session's most recent reply.
 
