@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import re
 import sys
@@ -19,7 +20,7 @@ from textual.screen import ModalScreen, Screen
 from textual.widget import Widget
 from textual.widgets import Static
 
-from . import config, eta, pickers, pins, prefs, procs, projects, state, tmux
+from . import config, eta, hosts, pickers, pins, prefs, projects, serve, state, tmux, version
 
 COLORS = {
     "working": "dodger_blue1",
@@ -92,17 +93,29 @@ def head_wrapped(text: str, width: int, n: int) -> list[str]:
     return lines
 
 
+def row_key(host: str, session: str) -> str:
+    return f"{host}\t{session}"
+
+
 class SessionRow(Widget):
     DEFAULT_CSS = """
     SessionRow { height: 1; padding: 0 1; }
     SessionRow.-selected { background: $boost; }
     """
 
-    def __init__(self, session: str) -> None:
+    def __init__(self, host: str, session: str, host_width: int = 0) -> None:
         super().__init__()
-        self.session_name = session
+        self.host, self.session_name, self.host_width = host, session, host_width
         self.info: dict = {}
         self.selected = False
+
+    @property
+    def key(self) -> str:
+        return row_key(self.host, self.session_name)
+
+    @property
+    def local(self) -> bool:
+        return self.host == hosts.LOCAL
 
     def set_info(self, info: dict) -> None:
         self.info = info
@@ -119,7 +132,12 @@ class SessionRow(Widget):
         text = Text(no_wrap=True, overflow="ellipsis")
         text.append("▶ " if self.selected else "  ", style="bold")
         text.append("● ", style=color)
-        text.append(f"{self.session_name.removeprefix(state.SESSION_PREFIX):<28}", style=f"bold {color}")
+        name = self.session_name.removeprefix(state.SESSION_PREFIX)
+        if self.host_width:
+            text.append(f"{name[:25]:<26}", style=f"bold {color}")
+            text.append(f"{self.host[: self.host_width]:<{self.host_width + 2}}", style="dim")
+        else:
+            text.append(f"{name:<28}", style=f"bold {color}")
         text.append(f"{label(status, self.info):<12}", style=color)
         text.append(f"{self.info.get('_eta') or '':<16}", style=color)
         ts = self.info.get("last_response_at")
@@ -128,11 +146,74 @@ class SessionRow(Widget):
 
 
 SORTS = {"name": "name", "used": "last used"}
-UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+HOST_STATUS = {"connected": ("●", "green3"), "connecting": ("◌", "yellow1"), "error": ("✗", "red1")}
+
+
+class HostsBar(Widget):
+    """Selectable row under the Menu tab: ←/→ picks a host, enter includes/excludes it."""
+
+    DEFAULT_CSS = """
+    HostsBar { height: 1; padding: 0 1; }
+    HostsBar.-selected { background: $boost; }
+    """
+
+    def __init__(self, screen: "MainScreen") -> None:
+        super().__init__()
+        self.main = screen
+        self.cursor = 0
+        self.selected = False
+
+    def options(self) -> list[str]:
+        names = self.main.host_names()
+        return names + (["@all"] if len(names) > 1 else []) + ["@manage"]
+
+    def current(self) -> str:
+        entries = self.options()
+        self.cursor = max(0, min(self.cursor, len(entries) - 1))
+        return entries[self.cursor]
+
+    def move_cursor(self, step: int) -> None:
+        self.cursor = max(0, min(len(self.options()) - 1, self.cursor + step))
+        self.refresh()
+
+    def point_at(self, entry: str) -> None:
+        if entry in self.options():
+            self.cursor = self.options().index(entry)
+
+    def set_selected(self, selected: bool) -> None:
+        self.selected = selected
+        self.set_class(selected, "-selected")
+        self.refresh()
+
+    def render(self):
+        text = Text(no_wrap=True, overflow="ellipsis")
+        text.append("▶ " if self.selected else "  ", style="bold")
+        text.append("Hosts    ", style="dim")
+        off = self.main.hosts_off()
+        current = self.current()
+        for entry in self.options():
+            here = self.selected and entry == current
+            cur = "reverse " if here else ""
+            if entry == "@all":
+                every = not (off & set(self.main.host_names()))
+                text.append(" all ", style=cur + ("bold" if every else "dim"))
+            elif entry == "@manage":
+                text.append(" manage… ", style=cur + "dim")
+            else:
+                on = entry not in off
+                text.append(" ✓ " if on else " ✗ ", style=cur + ("green3" if on else "grey50"))
+                text.append(entry, style=cur + ("bold" if on else "grey50 strike"))
+                remote = self.main.remotes.get(entry)
+                if remote and on:
+                    mark, color = HOST_STATUS[remote.status]
+                    text.append(" " + mark, style=cur + color)
+                text.append(" ", style=cur)
+            text.append(" ")
+        return text
 
 
 class SortBar(Widget):
-    """Selectable row under the Menu tab: ←/→ picks how every section is ordered."""
+    """Selectable row under the Hosts bar: ←/→ picks how every section is ordered."""
 
     DEFAULT_CSS = """
     SortBar { height: 1; padding: 0 1; }
@@ -197,10 +278,14 @@ class RecentRow(Widget):
     RecentRow.-selected { background: $boost; }
     """
 
-    def __init__(self, recent: projects.RecentSession) -> None:
+    def __init__(self, host: str, recent: projects.RecentSession, host_width: int = 0) -> None:
         super().__init__()
-        self.recent = recent
+        self.host, self.recent, self.host_width = host, recent, host_width
         self.selected = False
+
+    @property
+    def local(self) -> bool:
+        return self.host == hosts.LOCAL
 
     def set_selected(self, selected: bool) -> None:
         self.selected = selected
@@ -212,7 +297,11 @@ class RecentRow(Widget):
         text = Text(no_wrap=True, overflow="ellipsis")
         text.append("▶ " if self.selected else "  ", style="bold")
         text.append("○ ", style="grey50")
-        text.append(f"{r.title[:27]:<28}", style="bold" if r.named else "italic")
+        if self.host_width:
+            text.append(f"{r.title[:25]:<26}", style="bold" if r.named else "italic")
+            text.append(f"{self.host[: self.host_width]:<{self.host_width + 2}}", style="dim")
+        else:
+            text.append(f"{r.title[:27]:<28}", style="bold" if r.named else "italic")
         text.append(f"{pickers.short(r.cwd or '?')[-26:]:<28}", style="dim")
         ts = projects.last_used(r)
         text.append(f"used {ago(ts) + ' ago' if ts else '—'}", style="dim")
@@ -227,21 +316,25 @@ class DetailPanel(Widget):
     def __init__(self, preview_lines: int) -> None:
         super().__init__()
         self.preview_lines = preview_lines
-        self.session: str | None = None
-        self.info: dict = {}
-        self.recent: projects.RecentSession | None = None
+        self.row: SessionRow | None = None
+        self.recent: RecentRow | None = None
         self.hint: str | None = None
+        self.show_host = False
 
-    def show(self, session: str | None, info: dict) -> None:
-        self.session, self.info, self.recent, self.hint = session, info, None, None
+    def show(self, row: SessionRow | None, show_host: bool = False) -> None:
+        self.row, self.recent, self.hint, self.show_host = row, None, None, show_host
         self.refresh(layout=True)
 
-    def show_recent(self, recent: projects.RecentSession | None, hint: str | None = None) -> None:
-        self.session, self.info, self.recent, self.hint = None, {}, recent, hint
+    def show_recent(self, recent: RecentRow | None, hint: str | None = None, show_host: bool = False) -> None:
+        self.row, self.recent, self.hint, self.show_host = None, recent, hint, show_host
         self.refresh(layout=True)
+
+    def _where(self, host: str, cwd: str | None) -> Text | None:
+        parts = ([host] if self.show_host else []) + ([pickers.short(cwd) if host == hosts.LOCAL else cwd] if cwd else [])
+        return Text(f" {':'.join(parts)} ", style="dim") if parts else None
 
     def _render_recent(self):
-        r = self.recent
+        r = self.recent.recent
         times = (f"last prompt {ago(r.last_prompt_at) + ' ago' if r.last_prompt_at else 'unknown'} · "
                  f"last attached {ago(r.last_attached_at) + ' ago' if r.last_attached_at else 'unknown'}")
         body = f"{times}\nenter resume · f fork\n\n{r.last_reply or '(no reply recorded)'}"
@@ -249,7 +342,7 @@ class DetailPanel(Widget):
         return Panel(
             Text("\n".join(lines), style="grey70"),
             title=Text(f" {r.title[:60]} · not running ", style="bold"), title_align="left",
-            subtitle=Text(f" {pickers.short(r.cwd or '?')} ", style="dim"), subtitle_align="right",
+            subtitle=self._where(self.recent.host, r.cwd or "?"), subtitle_align="right",
             border_style="grey50", padding=(0, 1),
         )
 
@@ -258,35 +351,34 @@ class DetailPanel(Widget):
             return self._render_recent()
         if self.hint:
             return Text(self.hint, style="dim")
-        if not self.session:
+        if not self.row:
             return Text("")
-        status = state.display_status(self.info)
+        info = self.row.info
+        status = state.display_status(info)
         color = COLORS[status]
-        reply = self.info.get("last_message") or "(no response recorded yet)"
+        reply = info.get("last_message") or "(no response recorded yet)"
         if status == "waiting":
-            body = f"⚠ {self.info.get('waiting_message') or 'Waiting for input'}\n\n{reply}"
+            body = f"⚠ {info.get('waiting_message') or 'Waiting for input'}\n\n{reply}"
         elif status == "working":
-            body = f"(working for {ago(self.info.get('working_since'))}; previous reply:)\n{reply}"
+            body = f"(working for {ago(info.get('working_since'))}; previous reply:)\n{reply}"
         else:
             body = reply
-        if self.info.get("_eta_detail"):
-            body = f"⏱ {self.info['_eta_detail']}\n\n{body}"
-        if status in ("checked", "unchecked") and self.info.get("bg_untracked"):
-            n = self.info["bg_untracked"]
+        if info.get("_eta_detail"):
+            body = f"⏱ {info['_eta_detail']}\n\n{body}"
+        if status in ("checked", "unchecked") and info.get("bg_untracked"):
+            n = info["bg_untracked"]
             body = (f"(+{n} leftover shell{'s' if n > 1 else ''} Claude isn't tracking still running; "
                     "not counted as work)\n\n" + body)
         width = (self.size.width or 80) - 6
         lines = head_wrapped(body, width, self.preview_lines)
         title = Text.assemble(
-            (f" {self.session.removeprefix(state.SESSION_PREFIX)} ", f"bold {color}"),
-            (f"· {label(status, self.info)} ", color),
+            (f" {self.row.session_name.removeprefix(state.SESSION_PREFIX)} ", f"bold {color}"),
+            (f"· {label(status, info)} ", color),
         )
-        cwd = self.info.get("cwd")
-        subtitle = Text(f" {pickers.short(cwd)} ", style="dim") if cwd else None
         return Panel(
             Text("\n".join(lines), style=color),
-            title=title, title_align="left", subtitle=subtitle, subtitle_align="right",
-            border_style=color, padding=(0, 1),
+            title=title, title_align="left", subtitle=self._where(self.row.host, info.get("cwd")),
+            subtitle_align="right", border_style=color, padding=(0, 1),
         )
 
 
@@ -302,32 +394,37 @@ class MainScreen(Screen):
         Binding("up,k", "move(-1)", "Up", priority=True),
         Binding("down,j", "move(1)", "Down", priority=True),
         Binding("enter", "enter_session", "Attach", priority=True),
-        Binding("right,l", "open_actions", "Actions", priority=True),
+        Binding("right,l", "right", "Actions", priority=True),
+        Binding("left,h", "left", "Left", priority=True),
         Binding("p", "toggle_pin", "Pin"),
         Binding("d", "close_session", "Close"),
         Binding("u", "mark_unseen", "Mark unseen"),
         Binding("t", "ask_eta", "Time estimate"),
+        Binding("o", "only_host", "Only this host"),
         Binding("m", "open_menu", "Menu"),
         Binding("n", "new_session", "New"),
         Binding("r", "resume_session", "Resume"),
         Binding("f", "fork_session", "Fork"),
-        Binding("left,h", "left", "Left", priority=True),
         Binding("q,ctrl+c", "app.quit", "Quit", priority=True),
     ]
+    FIRST_SESSION = 2  # items: [hosts bar, sort bar, sessions…]
 
     def __init__(self, cfg: dict) -> None:
         super().__init__()
         self.cfg = cfg
         self.rows: list[SessionRow] = []  # running sessions
         self.items: list[Widget] = []  # everything selectable, in screen order (index points here)
-        self.recent_all: list[projects.RecentSession] = []
-        self.recent_header: RecentHeader | None = None
+        self.local_sessions: dict[str, dict] = {}
+        self.local_recent: list[projects.RecentSession] = []
+        self.remotes: dict[str, hosts.Remote] = {}
+        self.hosts_bar = HostsBar(self)
         self.sort_bar: SortBar | None = None
+        self.recent_header: RecentHeader | None = None
         self.recent_rows: list[RecentRow] = []
-        self.live_ids: set[str] = set()
-        self.index = 1  # -1 = the Menu tab, 0 = the sort bar; start on the first session
+        self.index = self.FIRST_SESSION  # -1 = the Menu tab
         self.eta_inflight: set[str] = set()
-        self.shown_layout: tuple = ()  # (ordered names, number pinned) currently on screen
+        self.shown_layout: tuple = ()
+        self.want_select: str | None = None  # select this row once it shows up (remote launches)
 
     def compose(self) -> ComposeResult:
         yield Static(id="title")
@@ -340,30 +437,123 @@ class MainScreen(Screen):
         )
 
     async def on_mount(self) -> None:
+        self.sync_remotes()
         await self.refresh_sessions()
         self._apply_selection()
         self.set_interval(1.0, self.refresh_sessions)
         self.load_recent()
         self.set_interval(30.0, self.load_recent)
 
+    def on_unmount(self) -> None:
+        for remote in self.remotes.values():
+            remote.stop()
+
+    # -------------------------------------------------- hosts
+
+    def host_names(self) -> list[str]:
+        return [hosts.LOCAL] + [h for h in self.app.prefs.get("hosts", []) if h != hosts.LOCAL]
+
+    def hosts_off(self) -> set[str]:
+        return set(self.app.prefs.get("hosts_off", [])) & set(self.host_names())
+
+    def shown_hosts(self) -> list[str]:
+        off = self.hosts_off()
+        return [h for h in self.host_names() if h not in off]
+
+    def multi_host(self) -> bool:
+        return len(self.host_names()) > 1
+
+    def host_width(self) -> int:
+        return min(16, max(len(h) for h in self.shown_hosts())) if self.multi_host() and self.shown_hosts() else 0
+
+    def sync_remotes(self) -> None:
+        """Connect to every shown remote host; drop connections to hidden/removed ones."""
+        wanted = set(self.shown_hosts()) - {hosts.LOCAL}
+        for host in list(self.remotes):
+            if host not in wanted:
+                self.remotes.pop(host).stop()
+        for host in wanted:
+            if host not in self.remotes:
+                self.remotes[host] = remote = hosts.Remote(
+                    host, int(self.cfg["recent_limit"]), self._host_changed)
+                remote.start()
+
+    def _host_changed(self) -> None:
+        self.hosts_bar.refresh()
+        if self.current_item() is self.hosts_bar:
+            self._update_detail()
+
+    def _save_hosts(self, names: list[str] | None = None, off: set[str] | None = None) -> None:
+        if names is not None:
+            self.app.prefs["hosts"] = [h for h in names if h != hosts.LOCAL]
+        if off is not None:
+            self.app.prefs["hosts_off"] = sorted(off & set(self.host_names()))
+        prefs.save(self.app.prefs)
+        self.sync_remotes()
+        self.call_later(self.refresh_sessions, True)
+
+    def hosts_enter(self) -> None:
+        entry = self.hosts_bar.current()
+        if entry == "@manage":
+            self.app.push_screen(ManageHosts(self.host_names()[1:], self), self._managed)
+        elif entry == "@all":
+            self._save_hosts(off=set())
+        else:
+            self._save_hosts(off=self.hosts_off() ^ {entry})
+
+    def _managed(self, chosen: list[str] | None) -> None:
+        if chosen is not None:
+            self._save_hosts(names=chosen)
+            self.hosts_bar.point_at("@manage")
+
+    def action_only_host(self) -> None:
+        if self.current_item() is self.hosts_bar:
+            entry = self.hosts_bar.current()
+            if not entry.startswith("@"):
+                self._save_hosts(off=set(self.host_names()) - {entry})
+                self.notify(f"Showing only {entry}", timeout=2)
+
+    def _host_hint(self) -> str:
+        lines = ["←/→ pick · enter show/hide that host's sessions · o show only it · "
+                 "all show every host · manage add hosts from ~/.ssh/config"]
+        entry = self.hosts_bar.current()
+        if entry == hosts.LOCAL:
+            lines.append("local: this machine")
+        elif remote := self.remotes.get(entry):
+            if remote.status == "connected":
+                lines.append(f"{entry}: connected · {len(remote.sessions)} session(s)")
+            elif remote.status == "connecting":
+                lines.append(f"{entry}: connecting…" + (f" (last error: {remote.error})" if remote.error else ""))
+            else:
+                lines.append(f"{entry}: {remote.error} · retrying")
+        elif entry in self.hosts_off():
+            lines.append(f"{entry}: hidden (enter to show and connect)")
+        return "\n".join(lines)
+
     # -------------------------------------------------- table
 
-    async def refresh_sessions(self) -> None:
-        names = tmux.list_claude_sessions()
-        state.prune(set(names))
-        self.live_ids = {sid for n in names if (sid := state.load(n).get("session_id"))}
-        if self._layout(names) != self.shown_layout:
-            await self._rebuild(names)
+    def session_entries(self) -> list[tuple[str, str, dict]]:
+        """(host, tmux session, info) for every session on the shown hosts."""
+        out = []
+        for host in self.shown_hosts():
+            sessions = self.local_sessions if host == hosts.LOCAL else self.remotes[host].sessions if host in self.remotes else {}
+            out.extend((host, name, info) for name, info in sessions.items())
+        return out
+
+    async def refresh_sessions(self, force_rebuild: bool = False) -> None:
+        if hosts.LOCAL in self.shown_hosts():
+            self.local_sessions = serve.sessions()
+        entries = self.session_entries()
+        if force_rebuild or self._layout(entries) != self.shown_layout:
+            await self._rebuild(entries)
         for r in self.recent_rows:
-            r.refresh()  # "prompted 3m ago" ticks
-        table = procs.ProcTable()
+            r.refresh()  # "used 3m ago" ticks
+        self.hosts_bar.refresh()
+        by_key = {row_key(h, n): info for h, n, info in entries}
         for row in self.rows:
-            info = state.load(row.session_name)
-            info["bg_shells"], info["bg_untracked"] = table.background_shells(
-                info.get("claude_pid"), info.get("bg_tasks")
-            )
-            self._maybe_ask_eta(row.session_name, info)
-            info["_eta"], info["_eta_detail"] = self._eta_text(row.session_name, info)
+            info = dict(by_key.get(row.key, {}))
+            self._maybe_ask_eta(row, info)
+            info["_eta"], info["_eta_detail"] = self._eta_text(row.key, info)
             row.set_info(info)
         self._update_detail()
 
@@ -371,13 +561,8 @@ class MainScreen(Screen):
 
     @work(thread=True, exclusive=True, group="recent")
     def load_recent(self) -> None:
-        running = set(self.live_ids)
-        table = procs.ProcTable()
-        for pid, args in table.args.items():
-            if table.is_claude(pid):
-                running.update(UUID_RE.findall(args))  # e.g. `claude --resume <id>` outside tmux
-        found = projects.recent_sessions(running, int(self.cfg["recent_limit"]))
-        self.app.call_from_thread(setattr, self, "recent_all", found)
+        found = serve.recent(serve.sessions(), int(self.cfg["recent_limit"]))
+        self.app.call_from_thread(setattr, self, "local_recent", found)
 
     def _sort(self) -> str:
         return "used" if self.app.prefs.get("sort") == "used" else "name"
@@ -385,62 +570,87 @@ class MainScreen(Screen):
     def _recent_expanded(self) -> bool:
         return bool(self.app.prefs.get("recent_expanded"))
 
-    def recent_shown(self) -> list[projects.RecentSession]:
-        live = [r for r in self.recent_all if r.session_id not in self.live_ids]
-        return projects.sort_recent(live, self._sort(), int(self.cfg["recent_limit"]))
+    def recent_shown(self) -> list[tuple[str, projects.RecentSession]]:
+        fields = {f.name for f in dataclasses.fields(projects.RecentSession)}
+        found: list[tuple[str, projects.RecentSession]] = []
+        live = {(h, info.get("session_id")) for h, _, info in self.session_entries()}
+        for host in self.shown_hosts():
+            if host == hosts.LOCAL:
+                found += [(host, r) for r in self.local_recent]
+            elif remote := self.remotes.get(host):
+                found += [(host, projects.RecentSession(**{k: v for k, v in d.items() if k in fields}))
+                          for d in remote.recent]
+        found = [(h, r) for h, r in found if (h, r.session_id) not in live]
+        top = sorted(found, key=lambda hr: projects.last_used(hr[1]), reverse=True)
+        top = top[: int(self.cfg["recent_limit"])]
+        return sorted(top, key=lambda hr: (hr[1].title.lower(), hr[0])) if self._sort() == "name" else top
 
     # ---- layout
 
-    def _layout(self, names: list[str]) -> tuple:
+    def _layout(self, entries: list[tuple[str, str, dict]]) -> tuple:
+        order = {h: i for i, h in enumerate(self.host_names())}
         if self._sort() == "used":
-            def used(n: str) -> float:
-                s = state.load(n)
-                return max(s.get("working_since") or 0, s.get("last_attached_at") or 0)
-            names = sorted(names, key=used, reverse=True)
-        pinned = pins.load()
-        top = [n for n in names if n in pinned]
-        recent = tuple(r.session_id for r in self.recent_shown())
-        return (tuple(top + [n for n in names if n not in pinned]), len(top),
-                recent, self._recent_expanded(), self._sort())
+            def used(e: tuple) -> float:
+                return max(e[2].get("working_since") or 0, e[2].get("last_attached_at") or 0)
+            entries = sorted(entries, key=used, reverse=True)
+        else:
+            entries = sorted(entries, key=lambda e: (e[1], order.get(e[0], 99)))
+        pinned = pins.load()  # by session name, so a pin applies on every host
+        top = [row_key(h, n) for h, n, _ in entries if n in pinned]
+        rest = [row_key(h, n) for h, n, _ in entries if n not in pinned]
+        recent = tuple(f"{h}:{r.session_id}" for h, r in self.recent_shown())
+        return (tuple(top + rest), len(top), recent, self._recent_expanded(), self._sort(),
+                tuple(self.shown_hosts()), self.host_width())
 
     @staticmethod
     def _key(item: Widget | None) -> str | None:
         if isinstance(item, SessionRow):
-            return item.session_name
+            return item.key
+        if isinstance(item, HostsBar):
+            return "@hosts"
         if isinstance(item, RecentHeader):
             return "@recent"
         if isinstance(item, SortBar):
             return "@sort"
         if isinstance(item, RecentRow):
-            return "@r:" + item.recent.session_id
+            return f"@r:{item.host}:{item.recent.session_id}"
         return None
 
-    async def _rebuild(self, names: list[str], select: str | None = None) -> None:
+    async def _rebuild(self, entries: list[tuple[str, str, dict]], select: str | None = None) -> None:
         current = select or self._key(self.current_item())
-        self.shown_layout = self._layout(names)
-        names, n_pinned = list(self.shown_layout[0]), self.shown_layout[1]
+        self.shown_layout = self._layout(entries)
+        keys, n_pinned = list(self.shown_layout[0]), self.shown_layout[1]
+        width = self.host_width()
         container = self.query_one("#list", VerticalScroll)
         await container.remove_children()
-        self.rows = [SessionRow(n) for n in names]
+        self.rows = [SessionRow(*k.split("\t", 1), host_width=width) for k in keys]
         self.sort_bar = SortBar(self._sort())
+        old_bar, self.hosts_bar = self.hosts_bar, HostsBar(self)  # removed widgets can't be remounted
+        self.hosts_bar.cursor = old_bar.cursor
         widgets: list[Widget] = list(self.rows)
         if n_pinned:
             widgets.insert(0, Static(Rule("Pinned", align="left", style="grey50"), classes="section"))
             widgets.insert(n_pinned + 1, Static(Rule("Other sessions", align="left", style="grey50"), classes="section"))
         if not self.rows:
-            widgets.append(Static("No tmux sessions named claude-* (press n to start one)", id="empty"))
+            msg = ("No hosts shown (pick one in the Hosts row)" if not self.shown_hosts()
+                   else "No tmux sessions named claude-* (press n to start one)")
+            widgets.append(Static(msg, id="empty"))
         recent = self.recent_shown()
         self.recent_header = RecentHeader(len(recent), self._recent_expanded())
-        self.recent_rows = [RecentRow(r) for r in recent] if self._recent_expanded() else []
-        widgets = [self.sort_bar, *widgets, self.recent_header, *self.recent_rows]
-        await container.mount_all(widgets)
-        self.items = [self.sort_bar, *self.rows, self.recent_header, *self.recent_rows]
+        self.recent_rows = [RecentRow(h, r, width) for h, r in recent] if self._recent_expanded() else []
+        await container.mount_all([self.hosts_bar, self.sort_bar, *widgets, self.recent_header, *self.recent_rows])
+        self.items = [self.hosts_bar, self.sort_bar, *self.rows, self.recent_header, *self.recent_rows]
         keys = [self._key(i) for i in self.items]
+        if self.want_select in keys:
+            current, self.want_select = self.want_select, None
         if current in keys:
             self.index = keys.index(current)
         elif self.index >= 0:
             self.index = min(self.index, len(self.items) - 1)
         self._apply_selection()
+
+    async def rebuild_list(self, select: str | None = None) -> None:
+        await self._rebuild(self.session_entries(), select=select)
 
     def _apply_selection(self) -> None:
         tab = Text(" ☰ Menu ", style="reverse bold" if self.index == -1 else "bold")
@@ -454,17 +664,19 @@ class MainScreen(Screen):
     def _update_detail(self) -> None:
         panel = self.query_one(DetailPanel)
         item = self.current_item()
+        multi = self.multi_host()
         if isinstance(item, RecentRow):
-            panel.show_recent(item.recent)
+            panel.show_recent(item, show_host=multi)
         elif isinstance(item, RecentHeader):
             panel.show_recent(None, "Sessions that aren't running. enter/→ show or hide · "
                                     "enter on one resumes it")
         elif isinstance(item, SortBar):
             panel.show_recent(None, "←/→ sort every section by name or by last used "
                                     "(your last prompt or attach)")
+        elif isinstance(item, HostsBar):
+            panel.show_recent(None, self._host_hint())
         else:
-            row = self.current_row()
-            panel.show(row.session_name if row else None, row.info if row else {})
+            panel.show(self.current_row(), show_host=multi)
 
     def current_item(self) -> Widget | None:
         return self.items[self.index] if 0 <= self.index < len(self.items) else None
@@ -481,6 +693,8 @@ class MainScreen(Screen):
         item = self.current_item()
         if self.index == -1:
             self.action_open_menu()
+        elif isinstance(item, HostsBar):
+            self.hosts_enter()
         elif isinstance(item, SortBar):
             self.call_later(self.cycle_sort, 1)
         elif isinstance(item, RecentHeader):
@@ -488,22 +702,34 @@ class MainScreen(Screen):
         elif isinstance(item, RecentRow):
             self.action_resume_recent()
         elif row := self.current_row():
-            self.go_to(row.session_name)
+            self.go_to(row.host, row.session_name)
 
     async def toggle_recent(self) -> None:
         self.app.prefs["recent_expanded"] = not self._recent_expanded()
         prefs.save(self.app.prefs)
-        await self._rebuild(tmux.list_claude_sessions(), select="@recent")
+        await self.rebuild_list(select="@recent")
 
     async def cycle_sort(self, step: int) -> None:
         keys = list(SORTS)
         self.app.prefs["sort"] = keys[(keys.index(self._sort()) + step) % len(keys)]
         prefs.save(self.app.prefs)
-        await self._rebuild(tmux.list_claude_sessions(), select="@sort")
+        await self.rebuild_list(select="@sort")
 
     def action_left(self) -> None:
-        if isinstance(self.current_item(), SortBar):
+        item = self.current_item()
+        if isinstance(item, HostsBar):
+            item.move_cursor(-1)
+            self._update_detail()
+        elif isinstance(item, SortBar):
             self.call_later(self.cycle_sort, -1)
+
+    def action_right(self) -> None:
+        item = self.current_item()
+        if isinstance(item, HostsBar):
+            item.move_cursor(1)
+            self._update_detail()
+        else:
+            self.action_open_actions()
 
     @work(exclusive=True, group="recent-launch")
     async def action_resume_recent(self, fork: bool = False) -> None:
@@ -511,8 +737,11 @@ class MainScreen(Screen):
         if not isinstance(item, RecentRow):
             return
         r = item.recent
-        if not r.cwd or not os.path.isdir(r.cwd):
+        if item.local and (not r.cwd or not os.path.isdir(r.cwd)):
             self.notify(f"Its folder {r.cwd or '(unknown)'} no longer exists.", severity="error")
+            return
+        if not r.cwd:
+            self.notify("Its folder is unknown.", severity="error")
             return
         base = (r.tmux_name.removeprefix(state.SESSION_PREFIX) if r.tmux_name else None) or \
             (r.title if r.named else os.path.basename(r.cwd))
@@ -520,34 +749,49 @@ class MainScreen(Screen):
         verb = "Fork" if fork else "Resume"
         name = await self.app.push_screen_wait(pickers.NamePrompt(
             f"{verb} {r.title[:40]}: name the tmux session",
-            default=f"{base}-fork" if fork else base, detail=f"in {pickers.short(r.cwd)}",
+            default=f"{base}-fork" if fork else base, detail=self._in(item.host, r.cwd),
+            exists=self._exists_on(item.host),
         ))
         if not name:
             return
         cmd = ["claude", "--resume", r.session_id]
         if fork:
             cmd += ["--fork-session", "--name", name]
-        await self.launch(name, r.cwd, cmd)
+        await self.launch(item.host, name, r.cwd, cmd)
         self.load_recent()
 
-    def action_mark_unseen(self) -> None:
+    def _in(self, host: str, directory: str) -> str:
+        return f"in {pickers.short(directory)}" if host == hosts.LOCAL else f"on {host} in {directory}"
+
+    def _exists_on(self, host: str):
+        if host == hosts.LOCAL:
+            return None  # NamePrompt checks local tmux itself
+        return lambda session: session in (self.remotes[host].sessions if host in self.remotes else {})
+
+    @work(group="remote-action")
+    async def action_mark_unseen(self) -> None:
         row = self.current_row()
         if not row:
             return
-        if state.mark_unseen(row.session_name):
-            row.set_info(state.load(row.session_name))
+        if row.local:
+            ok = state.mark_unseen(row.session_name)
+        else:
+            ok = (await hosts.rpc(row.host, {"op": "unseen", "session": row.session_name})).get("ok")
+        if ok:
+            row.info["checked"] = False
+            row.refresh()
             self._update_detail()
         else:
-            short = row.session_name.removeprefix(state.SESSION_PREFIX)
-            self.notify(f"{short} isn't finished, so there's nothing to mark.", timeout=3)
+            self.notify(f"{self._short(row)} isn't finished, so there's nothing to mark.", timeout=3)
 
     def _short(self, row: SessionRow) -> str:
-        return row.session_name.removeprefix(state.SESSION_PREFIX)
+        name = row.session_name.removeprefix(state.SESSION_PREFIX)
+        return name if row.local else f"{name} ({row.host})"
 
     async def action_toggle_pin(self) -> None:
         if row := self.current_row():
             now_pinned = pins.toggle(row.session_name)
-            await self._rebuild(tmux.list_claude_sessions(), select=row.session_name)
+            await self.rebuild_list(select=row.key)
             self.notify(f"{'Pinned' if now_pinned else 'Unpinned'} {self._short(row)}", timeout=2)
 
     @work(exclusive=True)
@@ -558,15 +802,20 @@ class MainScreen(Screen):
         short = self._short(row)
         ok = await self.app.push_screen_wait(ConfirmScreen(
             f"Close {short}?",
-            f"Kills tmux session {row.session_name} and the Claude running in it. "
-            "The conversation is saved; you can bring it back with r (resume).",
+            f"Kills tmux session {row.session_name}{'' if row.local else ' on ' + row.host} and the "
+            "Claude running in it. The conversation is saved; you can bring it back from Recent.",
         ))
         if not ok:
             return
-        if tmux.kill_session(row.session_name):
+        if row.local:
+            closed = tmux.kill_session(row.session_name)
+        else:
+            closed = (await hosts.rpc(row.host, {"op": "kill", "session": row.session_name})).get("ok")
+            tmux.kill_session(hosts.wrapper_name(row.host, row.session_name))
+        if closed:
             self.notify(f"Closed {short}", timeout=2)
         else:
-            self.notify(f"Couldn't close {row.session_name}", severity="error")
+            self.notify(f"Couldn't close {short}", severity="error")
         await self.refresh_sessions()
 
     def action_open_actions(self) -> None:
@@ -574,6 +823,9 @@ class MainScreen(Screen):
             self.action_open_menu()
             return
         item = self.current_item()
+        if isinstance(item, HostsBar):
+            self.hosts_enter()
+            return
         if isinstance(item, SortBar):
             self.call_later(self.cycle_sort, 1)
             return
@@ -618,14 +870,13 @@ class MainScreen(Screen):
     def _eta_enabled(self) -> bool:
         return bool(self.app.prefs.get("eta_enabled"))
 
-    def _maybe_ask_eta(self, session: str, info: dict, force: bool = False) -> bool:
+    def _maybe_ask_eta(self, row: SessionRow, info: dict, force: bool = False) -> bool:
         """Start an estimate request if one is due (or forced). Returns True if started."""
-        if session in self.eta_inflight or not (force or self._eta_enabled()):
+        if row.key in self.eta_inflight or not (force or self._eta_enabled()):
             return False
         if state.display_status(info) not in (("working", "background", "waiting") if force else ("working", "background")):
             return False
-        sid, cwd = info.get("session_id"), info.get("cwd")
-        if not sid or not cwd:
+        if not info.get("session_id") or not info.get("cwd"):
             return False
         now = time.time()
         since = info.get("working_since") or now
@@ -636,28 +887,24 @@ class MainScreen(Screen):
                     return False
             elif now - since < float(self.cfg["eta_first_after_seconds"]):
                 return False
-        self.eta_inflight.add(session)
-        self.run_worker(self._run_eta(session, sid, cwd, since), group="eta")
+        self.eta_inflight.add(row.key)
+        self.run_worker(self._run_eta(row.key, row.host, row.session_name), group="eta")
         return True
 
-    async def _run_eta(self, session: str, sid: str, cwd: str, since: float) -> None:
+    async def _run_eta(self, key: str, host: str, session: str) -> None:
         try:
-            with state.edit(session) as s:
-                s["eta_asked_at"] = time.time()
-            result = await eta.ask(sid, cwd, since)
-            if tmux.session_exists(session):
-                with state.edit(session) as s:
-                    s.update(result)
-                    if result.get("eta_minutes") is not None:
-                        s["eta_at"] = time.time()
+            if host == hosts.LOCAL:
+                await serve.run_eta(session)
+            else:
+                await hosts.rpc(host, {"op": "eta", "session": session}, timeout=eta.TIMEOUT_S + 30)
         finally:
-            self.eta_inflight.discard(session)
+            self.eta_inflight.discard(key)
 
-    def _eta_text(self, session: str, info: dict) -> tuple[str | None, str | None]:
+    def _eta_text(self, key: str, info: dict) -> tuple[str | None, str | None]:
         """(short text for the row, longer line for the detail panel)."""
         if not self._eta_enabled() or state.display_status(info) not in ("working", "background", "waiting"):
             return None, None
-        asking = session in self.eta_inflight
+        asking = key in self.eta_inflight
         if left := eta_left(info):
             detail = f"{left} · {info.get('eta_reason') or ''} (estimated {ago(info.get('eta_at'))} ago)"
             return left + (" …" if asking else ""), detail + (" · re-asking…" if asking else "")
@@ -672,24 +919,36 @@ class MainScreen(Screen):
         row = self.current_row()
         if not row:
             return
-        short = row.session_name.removeprefix(state.SESSION_PREFIX)
+        short = self._short(row)
         if not self._eta_enabled():
             self.notify("Time estimates are off (press m to turn them on).", timeout=3)
-        elif row.session_name in self.eta_inflight:
+        elif row.key in self.eta_inflight:
             self.notify(f"Already asking {short}…", timeout=3)
-        elif not self._maybe_ask_eta(row.session_name, row.info, force=True):
+        elif not self._maybe_ask_eta(row, row.info, force=True):
             self.notify(f"{short} isn't working on anything to estimate.", timeout=3)
         else:
-            row.info["_eta"], row.info["_eta_detail"] = self._eta_text(row.session_name, row.info)
+            row.info["_eta"], row.info["_eta_detail"] = self._eta_text(row.key, row.info)
             row.refresh()
             self._update_detail()
 
-    def go_to(self, session: str) -> None:
-        state.mark_checked(session)
-        if tmux.inside_tmux():
-            tmux.switch_to(session)
-        else:
-            self.app.exit(session)
+    def go_to(self, host: str, session: str) -> None:
+        if host == hosts.LOCAL:
+            state.mark_checked(session)
+            if tmux.inside_tmux():
+                tmux.switch_to(session)
+            else:
+                self.app.exit(session)
+            return
+        # Remote: the remote tmux hooks mark it checked once ssh attaches.
+        if not tmux.inside_tmux():
+            self.app.exit(("ssh", host, session))
+            return
+        wrapper = hosts.wrapper_name(host, session)
+        if not tmux.session_exists(wrapper) and not tmux.new_session_running(
+                wrapper, hosts.attach_argv(host, session)):
+            self.notify(f"Couldn't open a tmux session for {session} on {host}", severity="error")
+            return
+        tmux.switch_to(wrapper)
 
     # -------------------------------------------------- n / r / f
 
@@ -698,7 +957,7 @@ class MainScreen(Screen):
 
     @work(exclusive=True)
     async def action_new_session(self) -> None:
-        directory = await self.app.push_screen_wait(self._dir_picker("New Claude session: choose a folder"))
+        directory = await self.app.push_screen_wait(self._dir_picker("New Claude session (this machine): choose a folder"))
         if not directory:
             return
         name = await self.app.push_screen_wait(
@@ -706,11 +965,11 @@ class MainScreen(Screen):
                                detail=f"in {pickers.short(directory)}")
         )
         if name:
-            await self.launch(name, directory, ["claude", "--name", name])
+            await self.launch(hosts.LOCAL, name, directory, ["claude", "--name", name])
 
     @work(exclusive=True)
     async def action_resume_session(self) -> None:
-        directory = await self.app.push_screen_wait(self._dir_picker("Resume a Claude session: choose its folder"))
+        directory = await self.app.push_screen_wait(self._dir_picker("Resume a Claude session (this machine): choose its folder"))
         if not directory:
             return
         past = await self.app.push_screen_wait(pickers.SessionPicker(directory))
@@ -726,7 +985,7 @@ class MainScreen(Screen):
                                detail=f"in {pickers.short(directory)}")
         )
         if name:
-            await self.launch(name, directory, command)
+            await self.launch(hosts.LOCAL, name, directory, command)
 
     @work(exclusive=True)
     async def action_fork_session(self) -> None:
@@ -736,28 +995,258 @@ class MainScreen(Screen):
         row = self.current_row()
         if not row:
             return
-        info = state.load(row.session_name)
+        info = state.load(row.session_name) if row.local else row.info
         short = row.session_name.removeprefix(state.SESSION_PREFIX)
-        directory = info.get("cwd") or tmux.pane_path(row.session_name)
+        directory = info.get("cwd") or (tmux.pane_path(row.session_name) if row.local else None)
         if not directory:
             self.notify(f"Can't tell which folder {short} is in.", severity="error")
             return
         target = info.get("session_id") or short  # session id is exact; name is a fallback
         name = await self.app.push_screen_wait(
             pickers.NamePrompt(f"Fork {short}: name the new session", default=f"{short}-fork",
-                               detail=f"in {pickers.short(directory)}")
+                               detail=self._in(row.host, directory), exists=self._exists_on(row.host))
         )
         if name:
-            await self.launch(name, directory,
+            await self.launch(row.host, name, directory,
                               ["claude", "--resume", target, "--fork-session", "--name", name])
 
-    async def launch(self, name: str, directory: str, command: list[str]) -> None:
+    async def launch(self, host: str, name: str, directory: str, command: list[str]) -> None:
         session = state.SESSION_PREFIX + name
-        if not tmux.new_session(session, directory, command):
-            self.notify(f"Couldn't create tmux session {session}", severity="error")
+        if host == hosts.LOCAL:
+            if not tmux.new_session(session, directory, command):
+                self.notify(f"Couldn't create tmux session {session}", severity="error")
+                return
+            await self.refresh_sessions()
+            await self.rebuild_list(select=row_key(host, session))
+        else:
+            result = await hosts.rpc(host, {"op": "launch", "session": session, "cwd": directory,
+                                            "command": command})
+            if not result.get("ok"):
+                self.notify(f"Couldn't start {session} on {host}: {result.get('error') or 'failed'}",
+                            severity="error")
+                return
+            self.want_select = row_key(host, session)
+        self.go_to(host, session)
+
+
+class ManageHosts(ModalScreen[list[str] | None]):
+    """Choose which ~/.ssh/config hosts appear in the Hosts row, add one, or sync cm to them."""
+
+    DEFAULT_CSS = """
+    ManageHosts { align: center middle; background: $background 50%; }
+    ManageHosts > Vertical { width: 92; height: auto; max-height: 90%; padding: 0 1;
+                             border: round $accent; background: $surface; }
+    ManageHosts #list { height: auto; max-height: 24; }
+    ManageHosts Input { margin-bottom: 1; }
+    """
+    BINDINGS = [
+        Binding("up", "move(-1)", priority=True),
+        Binding("down", "move(1)", priority=True),
+        Binding("enter", "toggle", priority=True),
+        Binding("escape", "close", priority=True),
+    ]
+    ADD = "@add"
+    SYNC = "@sync"
+
+    def __init__(self, chosen: list[str], main: "MainScreen") -> None:
+        super().__init__()
+        self.chosen = list(chosen)
+        self.main = main
+        self.known = hosts.config_hosts()
+        self.index = 0
+        self.shown: list[str] = []
+        self.local = version.local_info()
+        self.synced: dict[str, tuple[bool | None, str]] = {}  # host -> (ok / None = running, message)
+
+    def compose(self) -> ComposeResult:
+        from textual.containers import Vertical
+        from textual.widgets import Input
+
+        with Vertical():
+            yield Static(Text("Manage hosts", style="bold"))
+            yield Static(self._local_line())
+            yield Input(placeholder="type to filter ~/.ssh/config hosts…", id="filter")
+            yield Static(id="list")
+            yield Static(Text("↑/↓ move · enter add/remove · esc done\n"
+                              "Each host needs key-based ssh and cm installed there (cm install).",
+                              style="dim"))
+
+    def _local_line(self) -> Text:
+        info = self.local
+        text = Text("This machine's cm: ", style="dim")
+        text.append(info["commit"] or "unknown (not a git checkout)", style="bold")
+        warn = []
+        if info["unpushed"]:
+            warn.append(f"{info['unpushed']} commit{'s' if info['unpushed'] > 1 else ''} not pushed")
+        if info["dirty"]:
+            warn.append("uncommitted changes")
+        if warn:
+            text.append(f"  ⚠ {', '.join(warn)}: sync only delivers what's pushed", style="yellow1")
+        return text
+
+    def on_mount(self) -> None:
+        self.query_one("#filter").focus()
+        self._draw()
+        self.set_interval(1.0, self._draw)  # versions / connection status update live
+
+    def on_input_changed(self) -> None:
+        self.index = 0
+        self._draw()
+
+    def _host_note(self, h: str) -> Text:
+        if h in self.synced:
+            ok, msg = self.synced[h]
+            return Text(f"  {msg}", style="yellow1" if ok is None else "green3" if ok else "red1")
+        remote = self.main.remotes.get(h)
+        if not remote:
+            return Text("")
+        if remote.status == "error" and remote.error and "too old" in remote.error:
+            return Text("  cm too old for remote use: sync it", style="yellow1")
+        if remote.status != "connected":
+            return Text(f"  {remote.status}" + (f": {remote.error[:50]}" if remote.error else ""), style="grey50")
+        if not remote.version:
+            return Text("  cm version unknown", style="grey50")
+        same = remote.version == self.local["commit"]
+        return Text(f"  cm {remote.version}" + ("" if same else " (differs)"),
+                    style="green3" if same else "yellow1")
+
+    def _draw(self) -> None:
+        from textual.widgets import Input
+
+        query = self.query_one("#filter", Input).value.strip().lower()
+        names = self.chosen + [h for h in self.known if h not in self.chosen]
+        self.shown = [self.ADD, self.SYNC] + [h for h in names if query in h.lower()]
+        self.index = max(0, min(self.index, len(self.shown) - 1))
+        text = Text()
+        for i, h in enumerate(self.shown):
+            sel = i == self.index
+            text.append("▶ " if sel else "  ", style="bold")
+            if h == self.ADD:
+                text.append("+ Add a new host to ~/.ssh/config…", style=("reverse " if sel else "") + "bold")
+            elif h == self.SYNC:
+                busy = any(ok is None for ok, _ in self.synced.values())
+                text.append("⟳ Sync cm versions" + (" (running…)" if busy else ""),
+                            style=("reverse " if sel else "") + "bold")
+                text.append("  git pull + reinstall cm on every ticked host", style="dim")
+            else:
+                on = h in self.chosen
+                text.append("[x] " if on else "[ ] ", style="green3" if on else "grey50")
+                text.append(h, style=("reverse " if sel else "") + ("bold" if on else ""))
+                if h not in self.known:
+                    text.append("  (not in ~/.ssh/config)", style="dim")
+                if on:
+                    text.append_text(self._host_note(h))
+            text.append("\n")
+        self.query_one("#list", Static).update(text)
+
+    def action_move(self, delta: int) -> None:
+        self.index = max(0, min(len(self.shown) - 1, self.index + delta))
+        self._draw()
+
+    def action_toggle(self) -> None:
+        h = self.shown[self.index]
+        if h == self.ADD:
+            self.app.push_screen(AddHost(self.known), self._added)
             return
-        await self._rebuild(tmux.list_claude_sessions(), select=session)
-        self.go_to(session)
+        if h == self.SYNC:
+            self.sync_all()
+            return
+        if h in self.chosen:
+            self.chosen.remove(h)
+        else:
+            self.chosen.append(h)
+        self._draw()
+
+    @work(exclusive=True, group="sync")
+    async def sync_all(self) -> None:
+        import asyncio
+
+        targets = list(self.chosen)
+        if not targets:
+            self.notify("Tick at least one host to sync.", timeout=3)
+            return
+
+        async def one(host: str) -> None:
+            self.synced[host] = (None, "syncing…")
+            self._draw()
+            ok, msg = await hosts.sync(host)
+            self.synced[host] = (ok, ("✓ " if ok else "✗ ") + msg)
+            if ok and (remote := self.main.remotes.get(host)):
+                remote.restart()  # run the updated `cm serve`
+            self._draw()
+
+        await asyncio.gather(*(one(h) for h in targets))
+        failed = [h for h in targets if not self.synced[h][0]]
+        self.notify(f"Sync failed on {', '.join(failed)}" if failed else "All hosts synced",
+                    severity="error" if failed else "information", timeout=4)
+
+    def _added(self, alias: str | None) -> None:
+        if alias:
+            self.known = hosts.config_hosts()
+            if alias not in self.chosen:
+                self.chosen.append(alias)
+            self._draw()
+
+    def action_close(self) -> None:
+        self.dismiss(self.chosen)
+
+
+class AddHost(ModalScreen[str | None]):
+    """Form that appends a Host block to ~/.ssh/config."""
+
+    DEFAULT_CSS = """
+    AddHost { align: center middle; background: $background 50%; }
+    AddHost > Vertical { width: 64; height: auto; padding: 0 1; border: round $accent; background: $surface; }
+    AddHost .error { color: $error; }
+    """
+    BINDINGS = [Binding("escape", "cancel", priority=True)]
+    FIELDS = [("alias", "Name (Host alias), e.g. lab-box"), ("hostname", "HostName: address or IP"),
+              ("user", "User (optional)"), ("port", "Port (optional)")]
+
+    def __init__(self, known: list[str]) -> None:
+        super().__init__()
+        self.known = known
+
+    def compose(self) -> ComposeResult:
+        from textual.containers import Vertical
+        from textual.widgets import Input
+
+        with Vertical():
+            yield Static(Text("Add a host to ~/.ssh/config", style="bold"))
+            for key, placeholder in self.FIELDS:
+                yield Input(placeholder=placeholder, id=key)
+            yield Static("", id="error", classes="error")
+            yield Static(Text("tab next field · enter save · esc cancel\n"
+                              "(~/.ssh/config is backed up once to config.bak-claude-manager)", style="dim"))
+
+    def on_mount(self) -> None:
+        self.query_one("#alias").focus()
+
+    def on_input_submitted(self) -> None:
+        from textual.widgets import Input
+
+        v = {key: self.query_one(f"#{key}", Input).value.strip() for key, _ in self.FIELDS}
+        error = self.query_one("#error", Static)
+        if not hosts.ALIAS_RE.match(v["alias"]) or v["alias"] == hosts.LOCAL:
+            error.update("Name: letters, digits, . - _ only (and not 'local').")
+        elif v["alias"] in self.known:
+            error.update(f"{v['alias']} is already in ~/.ssh/config.")
+        elif not v["hostname"] or any(c.isspace() for c in v["hostname"]):
+            error.update("HostName is required (no spaces).")
+        elif v["user"] and any(c.isspace() for c in v["user"]):
+            error.update("User can't contain spaces.")
+        elif v["port"] and not v["port"].isdigit():
+            error.update("Port must be a number.")
+        else:
+            try:
+                hosts.add_config_host(v["alias"], v["hostname"], v["user"], v["port"])
+            except OSError as e:
+                error.update(f"Couldn't write ~/.ssh/config: {e}")
+                return
+            self.dismiss(v["alias"])
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
 
 
 class ActionMenu(ModalScreen[str | None]):
@@ -910,10 +1399,17 @@ def main() -> None:
         if cmd in ("install", "uninstall"):
             getattr(install, cmd)()
             return
+        if cmd in ("serve", "rpc"):  # used by other machines' managers over ssh
+            serve.main(sys.argv[1:])
+            return
         sys.exit("usage: cm [install|uninstall]")
 
+    version.record()
     target = ManagerApp().run()
-    if target:
+    if isinstance(target, tuple):  # ("ssh", host, session)
+        argv = hosts.attach_argv(target[1], target[2])
+        os.execvp(argv[0], argv)
+    elif target:
         os.execvp("tmux", ["tmux", "attach-session", "-t", f"={target}"])
 
 

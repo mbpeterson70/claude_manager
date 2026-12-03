@@ -69,3 +69,15 @@ def new_session(session: str, cwd: str, command: list[str]) -> bool:
         return False
     _run("send-keys", "-t", f"={session}:", shlex.join(command), "Enter")
     return True
+
+
+def new_session_running(session: str, argv: list[str]) -> bool:
+    """Start a detached session whose pane runs argv directly (it closes when argv exits).
+
+    Used to hold an ssh into a remote session; its own status bar is hidden so only the remote
+    tmux's shows.
+    """
+    if _run("new-session", "-d", "-s", session, *argv) is None:
+        return False
+    _run("set-option", "-t", f"={session}:", "status", "off")  # -t is a pane target here
+    return True

@@ -48,7 +48,8 @@ named `cm` if it isn't already running).
 | ↑ / ↓ (j / k)  | move                                                          |
 | enter          | switch to the session                                         |
 | → / l          | action menu for the highlighted session (all the keys below)  |
-| p              | pin / unpin (pinned sessions are listed first, under "Pinned") |
+| ← / → on Hosts | pick a host; enter shows/hides its sessions, o shows only it |
+| p              | pin / unpin (pinned sessions are listed first, under "Pinned"; a pin is by name, so it applies on every host) |
 | d              | close the session (kills its tmux session; asks first)        |
 | ← / → on Sort  | sort every section by name or last used (prompt or attach)    |
 | u              | mark a finished session unseen (back to yellow) to revisit later |
@@ -83,6 +84,40 @@ recent_limit = 15             # how many not-running sessions the Recent section
 `~/.claude/manager/state/`. Sessions Claude Code has moved into its background daemon
 (which run outside tmux) are matched by Claude session name: `<name>` → `claude-<name>`. tmux hooks call `cm-hook --checked <session>` when you look at a
 session. The TUI polls tmux and those files once a second.
+
+### Other machines (Hosts)
+
+The **Hosts** row under the menu lists `local` plus any ssh hosts you add, then `all` (show every
+host) and `manage…`. In manage you can tick hosts from `~/.ssh/config` (including `Include`d
+files) or add a new `Host` block to it (backed up once to `config.bak-claude-manager`). The chosen
+hosts and which are hidden are saved in `~/.config/claude-manager/prefs.json`. With more than one
+host, each row shows its host next to the name; ● / ◌ / ✗ in the Hosts row means connected /
+connecting / failed (the detail panel says why).
+
+Each remote host needs:
+
+- ssh login without a password prompt (keys or an agent; the manager uses `BatchMode`)
+- tmux, Claude Code, and this tool installed there with `cm install` run (its hooks record status)
+
+For each shown host the manager keeps one `ssh <host> cm serve` running, which streams that
+machine's sessions as JSON when they change, plus a shared ssh control connection (sockets in
+`~/.cache/claude-manager/ssh/`) so actions are quick. Attach, pin, close, mark unseen, time
+estimates, fork and Recent → resume all work on remote sessions; actions run through
+`ssh <host> cm rpc …`. **n** and **r** start sessions on this machine only, for now.
+
+**Keeping hosts up to date.** Each machine records where its cm checkout lives in
+`~/.config/claude-manager/install.json` (written by `cm`, `cm serve` and `cm install`). Manage
+shows each host's cm commit next to this machine's, and **⟳ Sync cm versions** runs, on every
+ticked host: find its checkout (that file, or uv's install receipt for older installs),
+`git pull --ff-only`, reinstall if `pyproject.toml` changed, and `cm install`. It deploys what's
+committed and pushed, so manage warns when this machine has unpushed commits or uncommitted
+changes. The host needs non-interactive git access to the repo (e.g. a GitHub ssh key there).
+
+Enter on a remote session opens a local tmux session (`<host>_claude-<name>`, its status bar
+hidden) running `ssh -t <host> tmux attach`. That's tmux inside tmux: your prefix goes to the
+outer tmux, so **prefix + C** still brings you back to the manager. To send a key to the remote
+tmux, press the prefix twice (e.g. prefix prefix d detaches the remote one, which also closes the
+local wrapper).
 
 ### Recent sessions
 

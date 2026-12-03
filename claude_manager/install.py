@@ -158,6 +158,9 @@ def install() -> None:
     cm_hook, manager = _exe("cm-hook"), _exe("cm")
     install_claude_hooks(cm_hook)
     install_tmux(cm_hook, manager)
+    from . import version
+
+    version.record()  # where this checkout lives, for "Sync cm versions" from other machines
     print(
         "\nDone. Already-running Claude sessions may need a restart to pick up hooks.\n"
         "Press prefix + C in tmux to open the manager."

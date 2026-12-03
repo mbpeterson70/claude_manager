@@ -6,6 +6,7 @@ import os
 import re
 import time
 from pathlib import Path
+from typing import Callable
 
 from rich.text import Text
 from textual import on, work
@@ -257,9 +258,12 @@ class NamePrompt(ModalScreen[str | None]):
     """
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
 
-    def __init__(self, title: str, default: str = "", detail: str = "") -> None:
+    def __init__(self, title: str, default: str = "", detail: str = "",
+                 exists: Callable[[str], bool] | None = None) -> None:
+        """exists: checks a full tmux session name (default: does it exist in local tmux)."""
         super().__init__()
         self.title_text, self.default, self.detail = title, sanitize(default), detail
+        self.exists = exists or tmux.session_exists
 
     def compose(self) -> ComposeResult:
         with Vertical():
@@ -281,7 +285,7 @@ class NamePrompt(ModalScreen[str | None]):
         error = self.query_one("#error", Static)
         if not NAME_RE.match(name):
             error.update("Use letters, digits, - and _ only.")
-        elif tmux.session_exists(state.SESSION_PREFIX + name):
+        elif self.exists(state.SESSION_PREFIX + name):
             error.update(f"tmux session {state.SESSION_PREFIX}{name} already exists.")
         else:
             self.dismiss(name)

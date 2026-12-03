@@ -1,0 +1,154 @@
+"""What one machine reports about its Claude sessions, locally or to a remote manager over ssh.
+
+    cm serve           # stream JSON snapshots on stdout (one line each time something changes)
+    cm rpc '<json>'    # do one thing to a session here and print a JSON result
+
+The manager runs these on other hosts through ssh (see hosts.py), so a remote host needs `cm`
+installed and `cm install` run there too (its hooks are what record session status).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import json
+import os
+import re
+import sys
+import time
+
+from . import procs, projects, state, tmux, version
+
+PROTOCOL = 1
+HEARTBEAT_S = 5
+RECENT_EVERY_S = 30
+MAX_MESSAGE_CHARS = 4000
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def sessions() -> dict[str, dict]:
+    """{tmux session name: state info + live background-shell counts} for this machine."""
+    names = tmux.list_claude_sessions()
+    state.prune(set(names))
+    table = procs.ProcTable()
+    out = {}
+    for name in names:
+        info = state.load(name)
+        info.pop("bg_scan", None)  # hook bookkeeping, not for display
+        info["bg_shells"], info["bg_untracked"] = table.background_shells(
+            info.get("claude_pid"), info.get("bg_tasks")
+        )
+        out[name] = info
+    return out
+
+
+def running_ids(snapshot: dict[str, dict]) -> set[str]:
+    """Claude session ids running here: in claude-* tmux sessions or any `claude --resume <id>`."""
+    ids = {sid for info in snapshot.values() if (sid := info.get("session_id"))}
+    table = procs.ProcTable()
+    for pid, args in table.args.items():
+        if table.is_claude(pid):
+            ids.update(UUID_RE.findall(args))
+    return ids
+
+
+def recent(snapshot: dict[str, dict], limit: int) -> list[projects.RecentSession]:
+    return projects.recent_sessions(running_ids(snapshot), limit)
+
+
+# ------------------------------------------------------------------ cm serve
+
+def _trim(snapshot: dict[str, dict]) -> dict[str, dict]:
+    for info in snapshot.values():
+        if len(info.get("last_message") or "") > MAX_MESSAGE_CHARS:
+            info["last_message"] = info["last_message"][:MAX_MESSAGE_CHARS]
+    return snapshot
+
+
+def serve(limit: int = 15) -> None:
+    """Print {"v", "now", "sessions"[, "recent"]} whenever sessions change (and a heartbeat)."""
+    version.record()
+    commit = version.commit()
+    last_sent, last_at = None, 0.0
+    recent_at, last_recent = 0.0, None
+    try:
+        while True:
+            now = time.time()
+            snap = _trim(sessions())
+            msg: dict = {"v": PROTOCOL, "now": now, "version": commit}
+            body = json.dumps(snap, sort_keys=True)
+            if body != last_sent or now - last_at >= HEARTBEAT_S:
+                msg["sessions"] = snap
+            if now - recent_at >= RECENT_EVERY_S:
+                recent_at = now
+                found = [dataclasses.asdict(r) for r in recent(snap, limit)]
+                for r in found:
+                    r["last_reply"] = (r.get("last_reply") or "")[:MAX_MESSAGE_CHARS]
+                if found != last_recent:
+                    msg["recent"] = last_recent = found
+            if len(msg) > 2:
+                sys.stdout.write(json.dumps(msg) + "\n")
+                sys.stdout.flush()
+                last_sent, last_at = body, now
+            time.sleep(1)
+    except (BrokenPipeError, KeyboardInterrupt):
+        try:
+            sys.stdout = open(os.devnull, "w")  # don't complain about the closed pipe at exit
+        except OSError:
+            pass
+
+
+# ------------------------------------------------------------------ cm rpc
+
+def rpc(request: dict) -> dict:
+    """One action on a session on this machine. Mirrors what the TUI does locally."""
+    op = request.get("op")
+    session = request.get("session") or ""
+    if op != "launch" and not session.startswith(state.SESSION_PREFIX):
+        return {"ok": False, "error": "bad session name"}
+    if op == "unseen":
+        return {"ok": state.mark_unseen(session)}
+    if op == "kill":
+        return {"ok": tmux.kill_session(session)}
+    if op == "launch":
+        cwd, command = request.get("cwd") or "", request.get("command") or []
+        if not session.startswith(state.SESSION_PREFIX):
+            return {"ok": False, "error": "bad session name"}
+        if tmux.session_exists(session):
+            return {"ok": False, "error": f"{session} already exists"}
+        if not os.path.isdir(cwd):
+            return {"ok": False, "error": f"folder {cwd} doesn't exist"}
+        return {"ok": tmux.new_session(session, cwd, command)}
+    if op == "eta":
+        return asyncio.run(run_eta(session))
+    return {"ok": False, "error": f"unknown op {op!r}"}
+
+
+async def run_eta(session: str) -> dict:
+    """Ask the session for a time estimate and store the answer in its state file."""
+    from . import eta
+
+    info = state.load(session)
+    sid, cwd = info.get("session_id"), info.get("cwd")
+    if not sid or not cwd:
+        return {"ok": False, "error": "session id / folder unknown"}
+    with state.edit(session) as s:
+        s["eta_asked_at"] = time.time()
+    result = await eta.ask(sid, cwd, info.get("working_since") or time.time())
+    if tmux.session_exists(session):
+        with state.edit(session) as s:
+            s.update(result)
+            if result.get("eta_minutes") is not None:
+                s["eta_at"] = time.time()
+    return {"ok": result.get("eta_minutes") is not None, **result}
+
+
+def main(args: list[str]) -> None:
+    if args[:1] == ["serve"]:
+        serve(int(args[1]) if len(args) > 1 else 15)
+    elif args[:1] == ["rpc"] and len(args) == 2:
+        try:
+            result = rpc(json.loads(args[1]))
+        except Exception as e:  # noqa: BLE001 - report, don't traceback over ssh
+            result = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+        print(json.dumps(result))
