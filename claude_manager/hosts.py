@@ -198,6 +198,7 @@ class Remote:
         self.host, self.recent_limit, self.on_change = host, recent_limit, on_change
         self.sessions: dict[str, dict] = {}
         self.recent: list[dict] = []
+        self.pins: set[str] | None = None  # that host's pins (None: unknown / old cm)
         self.version: str | None = None  # commit of cm on that host (None: unknown / too old)
         self.status = "connecting"  # connecting | connected | error
         self.error: str | None = None
@@ -212,7 +213,7 @@ class Remote:
     def restart(self) -> None:
         """Reconnect now (e.g. after its cm was updated, so the new `cm serve` runs)."""
         self.stop()
-        self.sessions, self.recent, self.version, self.error = {}, [], None, None
+        self.sessions, self.recent, self.version, self.error, self.pins = {}, [], None, None, None
         self.start()
 
     def stop(self) -> None:
@@ -261,7 +262,7 @@ class Remote:
                 raise
             rc = await proc.wait()
             await drain
-            self.sessions, self.recent = {}, []
+            self.sessions, self.recent, self.pins = {}, [], None
             self._set("error", explain(self.host, rc, err_tail.decode(errors="replace"))
                       if rc else "connection closed")
             await asyncio.sleep(delay)
@@ -278,6 +279,8 @@ class Remote:
                         if isinstance(info.get(k), (int, float)):
                             info[k] += skew
             self.sessions = sessions
+            if isinstance(msg.get("pins"), list):
+                self.pins = set(msg["pins"])
         if "recent" in msg:
             recent = msg["recent"]
             if abs(skew) > 2:

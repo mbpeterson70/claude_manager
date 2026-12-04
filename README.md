@@ -51,7 +51,7 @@ named `cm` if it isn't already running).
 | enter          | switch to the session                                         |
 | → / l          | action menu for the highlighted session (all the keys below)  |
 | ← / → on Hosts | pick a host; enter shows/hides its sessions, o shows only it |
-| p              | pin / unpin (pinned sessions are listed first, under "Pinned"; a pin is by name, so it applies on every host) |
+| p              | pin / unpin (pinned sessions are listed first, under "Pinned"; pins are by name and synced to every connected host) |
 | d              | close the session (kills its tmux session; asks first)        |
 | ← / → on Sort  | sort every section by name or last used (prompt or attach)    |
 | u              | mark a finished session unseen (back to yellow) to revisit later |
@@ -92,7 +92,10 @@ session. The TUI polls tmux and those files once a second.
 The **Hosts** row under the menu lists `local` plus any ssh hosts you add, then `all` (show every
 host) and `manage…`. In manage you can tick hosts from `~/.ssh/config` (including `Include`d
 files) or add a new `Host` block to it (backed up once to `config.bak-claude-manager`). The chosen
-hosts and which are hidden are saved in `~/.config/claude-manager/prefs.json`. With more than one
+hosts and which are hidden are saved in `~/.config/claude-manager/prefs.json`. Pins are kept in
+each machine's `~/.claude/manager/pins.json`; the manager shows the union of every connected
+host's pins and writes each pin/unpin to all of them (a host that's offline or hidden at the time
+won't get that change). With more than one
 host, each row shows its host next to the name; ● / ◌ / ✗ in the Hosts row means connected /
 connecting / failed (the detail panel says why).
 

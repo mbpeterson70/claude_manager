@@ -595,7 +595,7 @@ class MainScreen(Screen):
             entries = sorted(entries, key=used, reverse=True)
         else:
             entries = sorted(entries, key=lambda e: (e[1], order.get(e[0], 99)))
-        pinned = pins.load()  # by session name, so a pin applies on every host
+        pinned = self.all_pins()  # by session name, so a pin applies on every host
         top = [row_key(h, n) for h, n, _ in entries if n in pinned]
         rest = [row_key(h, n) for h, n, _ in entries if n not in pinned]
         recent = tuple(f"{h}:{r.session_id}" for h, r in self.recent_shown())
@@ -788,11 +788,36 @@ class MainScreen(Screen):
         name = row.session_name.removeprefix(state.SESSION_PREFIX)
         return name if row.local else f"{name} ({row.host})"
 
+    def all_pins(self) -> set[str]:
+        """This machine's pins plus every connected host's (pins are kept in sync everywhere)."""
+        found = pins.load()
+        for remote in self.remotes.values():
+            if remote.status == "connected" and remote.pins:
+                found |= remote.pins
+        return found
+
+    @work(group="pins")
     async def action_toggle_pin(self) -> None:
-        if row := self.current_row():
-            now_pinned = pins.toggle(row.session_name)
-            await self.rebuild_list(select=row.key)
-            self.notify(f"{'Pinned' if now_pinned else 'Unpinned'} {self._short(row)}", timeout=2)
+        import asyncio
+
+        row = self.current_row()
+        if not row:
+            return
+        name = row.session_name
+        now_pinned = name not in self.all_pins()
+        pins.set_pinned(name, now_pinned)
+        # Every connected host gets the change; update our copy now so it doesn't flicker back
+        # before their next snapshot arrives.
+        targets = [r for r in self.remotes.values() if r.status == "connected" and r.pins is not None]
+        for remote in targets:
+            (remote.pins.add if now_pinned else remote.pins.discard)(name)
+        await self.rebuild_list(select=row.key)
+        self.notify(f"{'Pinned' if now_pinned else 'Unpinned'} {self._short(row)}", timeout=2)
+        results = await asyncio.gather(*(hosts.rpc(r.host, {"op": "pin", "session": name, "pinned": now_pinned})
+                                         for r in targets))
+        failed = [r.host for r, res in zip(targets, results) if not res.get("ok")]
+        if failed:
+            self.notify(f"Couldn't update the pin on {', '.join(failed)}", severity="warning", timeout=4)
 
     @work(exclusive=True)
     async def action_close_session(self) -> None:
@@ -849,7 +874,7 @@ class MainScreen(Screen):
         status = state.display_status(row.info)
         actions = [
             ("enter", "enter_session", "Attach", True),
-            ("p", "toggle_pin", "Unpin" if row.session_name in pins.load() else "Pin", True),
+            ("p", "toggle_pin", "Unpin" if row.session_name in self.all_pins() else "Pin", True),
             ("u", "mark_unseen", "Mark unseen", status == "checked"),
             ("t", "ask_eta", "Ask for a time estimate",
              self._eta_enabled() and status in ("working", "background", "waiting")),
