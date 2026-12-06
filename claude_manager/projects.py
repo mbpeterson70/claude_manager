@@ -14,6 +14,7 @@ SKIP_DIRS = {
     "target", "site-packages", "snap",
 }
 _CWD_RE = re.compile(r'"cwd":"((?:[^"\\]|\\.)*)"')
+_TS_RE = re.compile(r'"timestamp":"([^"]+)"')
 
 
 def mangle(path: str) -> str:
@@ -240,3 +241,54 @@ def sort_recent(sessions: list[RecentSession], by: str, limit: int) -> list[Rece
     """The `limit` most recently used, ordered by last use or by name."""
     top = sorted(sessions, key=last_used, reverse=True)[:limit]
     return sorted(top, key=lambda s: s.title.lower()) if by == "name" else top
+
+
+_transcripts: dict[str, Path] = {}
+_activity: dict[Path, tuple[tuple[float, int], float | None]] = {}  # path -> ((mtime, size), result)
+ACTIVITY_TAIL_BYTES = 256 * 1024
+
+
+def _last_timestamp(path: Path) -> float | None:
+    """Time of the newest timestamped entry (messages, tool results, progress). Claude Code also
+    appends untimestamped bookkeeping lines (mode, last-prompt, ...) while idle, so the file's
+    mtime alone would say a session is active when it isn't."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    key = (st.st_mtime, st.st_size)
+    if (hit := _activity.get(path)) and hit[0] == key:
+        return hit[1]
+    found = None
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, st.st_size - ACTIVITY_TAIL_BYTES))
+            lines = f.read().decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        lines = []
+    for line in reversed(lines):
+        m = _TS_RE.search(line)
+        if m and (found := _iso(m.group(1))):
+            break
+    if found is None and hit:
+        found = hit[1]  # tail was all bookkeeping: keep what we knew
+    _activity[path] = (key, found)
+    return found
+
+
+def last_activity(session_id: str | None, cwd: str | None = None) -> float | None:
+    """When a Claude session (or one of its subagents) last recorded a message, or None if unknown.
+
+    Time-estimate forks run with --no-session-persistence, so asking for an ETA doesn't count.
+    """
+    if not session_id:
+        return None
+    path = _transcripts.get(session_id)
+    if not path or not path.exists():
+        guess = PROJECTS / mangle(cwd) / f"{session_id}.jsonl" if cwd else None
+        path = guess if guess and guess.exists() else next(PROJECTS.glob(f"*/{session_id}.jsonl"), None)
+        if not path:
+            return None
+        _transcripts[session_id] = path
+    times = [_last_timestamp(p) for p in (path, *path.with_suffix("").joinpath("subagents").glob("*.jsonl"))]
+    return max((t for t in times if t), default=None)

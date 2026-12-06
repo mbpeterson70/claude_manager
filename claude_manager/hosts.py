@@ -24,7 +24,7 @@ SSH_CONFIG = SSH_DIR / "config"
 CONTROL_DIR = Path.home() / ".cache" / "claude-manager" / "ssh"
 STREAM_LIMIT = 16 * 1024 * 1024  # max bytes per snapshot line
 TIME_FIELDS = ("last_response_at", "working_since", "eta_at", "eta_asked_at", "last_attached_at",
-               "updated_at")
+               "updated_at", "activity_at")
 ALIAS_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 
 

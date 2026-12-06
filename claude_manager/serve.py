@@ -27,7 +27,7 @@ UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 
 
 def sessions() -> dict[str, dict]:
-    """{tmux session name: state info + live background-shell counts} for this machine."""
+    """{tmux session name: state info + live background-shell counts + last transcript activity}."""
     names = tmux.list_claude_sessions()
     state.prune(set(names))
     table = procs.ProcTable()
@@ -38,6 +38,7 @@ def sessions() -> dict[str, dict]:
         info["bg_shells"], info["bg_untracked"] = table.background_shells(
             info.get("claude_pid"), info.get("bg_tasks")
         )
+        info["activity_at"] = projects.last_activity(info.get("session_id"), info.get("cwd"))
         out[name] = info
     return out
 

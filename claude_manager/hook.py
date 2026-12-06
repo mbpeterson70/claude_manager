@@ -143,6 +143,21 @@ def handle_claude_event(event: dict, session: str) -> None:
                 **ident,
             )
 
+    elif name == "StopFailure":
+        # The turn died on an API error (usage limit, overload, auth, ...); Stop doesn't fire then.
+        code = event.get("error") if isinstance(event.get("error"), str) else None
+        detail = event.get("last_assistant_message")
+        text = "⚠ Turn ended by an API error" + (f" ({code})" if code else "")
+        text += f": {detail}" if isinstance(detail, str) and detail else ""
+        with state.edit(session) as s:
+            s.update(
+                status=state.DONE,
+                checked=tmux.has_focused_client(session),
+                waiting_message=None,
+                last_response_at=now,
+                last_message=text,
+            )
+
     elif name == "SessionEnd":
         with state.edit(session) as s:
             s.update(status=state.ENDED, waiting_message=None)

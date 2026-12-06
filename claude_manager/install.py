@@ -29,6 +29,7 @@ CLAUDE_EVENTS: dict[str, str | None] = {
     "UserPromptSubmit": None,
     "Notification": None,
     "Stop": None,
+    "StopFailure": None,  # turn ended by an API error (e.g. usage limit): not working any more
     "SessionEnd": None,
     "PreToolUse": "AskUserQuestion",
     "PostToolUse": "*",

@@ -76,6 +76,7 @@ search_roots = ["~"]    # folders the n/r picker scans
 search_depth = 4        # how deep below each root
 eta_interval_minutes = 5      # re-ask working sessions for a time estimate this often
 eta_first_after_seconds = 60  # first ask once a request has been running this long
+eta_idle_minutes = 30         # stop asking once the session's transcript has been idle this long
 recent_limit = 15             # how many not-running sessions the Recent section lists
 ```
 
@@ -135,10 +136,13 @@ have no attach time).
 
 ### Time estimates
 
-For sessions that are working (or waiting on background shells), the manager periodically runs
+For sessions that are working, the manager periodically runs
 `claude -p --resume <id> --fork-session --no-session-persistence` and asks how long is left. The
 fork reads the transcript, answers once and saves nothing, so the live session is never touched.
-Each ask costs roughly $0.02–0.10 depending on conversation length (mostly cached reads). The row
+Each ask replays the whole conversation, so it can cost as much as a turn of that session; to keep
+that bounded, it only re-asks when the session's transcript has changed since the last estimate,
+and stops once nothing has happened for `eta_idle_minutes` (30). Sessions that are only waiting
+on background shells (servers, watchers) aren't asked automatically; press `t` to ask one. The row
 shows a countdown from the latest answer. Toggle it in the menu (saved to
 `~/.config/claude-manager/prefs.json`). Estimates are Claude's guesses: decent for long jobs with
 visible progress, loose for open-ended work.

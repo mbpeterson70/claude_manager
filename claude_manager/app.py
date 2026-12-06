@@ -899,15 +899,24 @@ class MainScreen(Screen):
         """Start an estimate request if one is due (or forced). Returns True if started."""
         if row.key in self.eta_inflight or not (force or self._eta_enabled()):
             return False
-        if state.display_status(info) not in (("working", "background", "waiting") if force else ("working", "background")):
+        # Automatic asks only while Claude is actively working. Not for "background" (a finished
+        # turn with long-lived shells such as servers or watchers), and never twice for the same
+        # transcript: each ask replays the whole conversation, so a session that looks busy but
+        # isn't (stuck status, endless shell) would otherwise burn tokens every few minutes.
+        if state.display_status(info) not in (("working", "background", "waiting") if force else ("working",)):
             return False
         if not info.get("session_id") or not info.get("cwd"):
             return False
         now = time.time()
         since = info.get("working_since") or now
         if not force:
+            activity = info.get("activity_at") or since  # None: older cm on a remote host
+            if now - activity > float(self.cfg["eta_idle_minutes"]) * 60:
+                return False  # nothing has happened in a long while; don't keep asking
             last = info.get("eta_asked_at")
             if last and last >= since:
+                if last >= activity:
+                    return False  # nothing new since the last estimate
                 if now - last < float(self.cfg["eta_interval_minutes"]) * 60:
                     return False
             elif now - since < float(self.cfg["eta_first_after_seconds"]):
