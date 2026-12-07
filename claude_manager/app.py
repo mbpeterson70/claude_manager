@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import os
 import re
+import shutil
 import sys
 import textwrap
 import time
@@ -1569,6 +1570,29 @@ class ManagerApp(App):
         self.push_screen(MainScreen(self.cfg))
 
 
+def open_in_tmux() -> bool:
+    """Show the manager in its own tmux session (named `cm`, as prefix + C does) instead of in this
+    terminal: attach to it, or switch to it from inside tmux, starting it if needed.
+
+    Returns False when the manager should run right here: this process *is* that session's
+    manager (it was started by the code below or by prefix + C), or tmux isn't installed.
+    """
+    from .install import MANAGER_SESSION
+
+    if not shutil.which("tmux") or tmux.current_session() == MANAGER_SESSION:
+        return False
+    exe = os.path.abspath(sys.argv[0])
+    argv = [exe] if os.access(exe, os.X_OK) else [sys.executable, "-m", "claude_manager.app"]
+    if not tmux.inside_tmux():
+        # -A: attach if the session exists (argv is then ignored), else create it running argv.
+        os.execvp("tmux", ["tmux", "new-session", "-A", "-s", MANAGER_SESSION, *argv])
+    if not tmux.session_exists(MANAGER_SESSION) and not tmux.new_session_running(
+            MANAGER_SESSION, argv, hide_status=False):
+        sys.exit(f"cm: couldn't start tmux session {MANAGER_SESSION}")
+    tmux.switch_to(MANAGER_SESSION)
+    return True
+
+
 def main() -> None:
     if len(sys.argv) > 1:
         from . import install
@@ -1583,6 +1607,8 @@ def main() -> None:
         sys.exit("usage: cm [install|uninstall]")
 
     version.record()
+    if open_in_tmux():
+        return
     target = ManagerApp().run()
     if isinstance(target, tuple):  # ("ssh", host, session)
         argv = hosts.attach_argv(target[1], target[2])

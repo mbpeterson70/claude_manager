@@ -42,8 +42,9 @@ pane:
 tmux new -s claude-myproject claude
 ```
 
-Or press **n** in the manager. Press **prefix + C** from any tmux session to open the manager (it starts in a session
-named `cm` if it isn't already running).
+Or press **n** in the manager. The manager always runs in a tmux session named `cm`: running `cm`
+attaches to it (or switches to it, from inside tmux), starting it first if needed, and **prefix + C**
+does the same from any tmux session. Quitting the manager (q) closes that session.
 
 | Key            | Action                                                        |
 |----------------|---------------------------------------------------------------|

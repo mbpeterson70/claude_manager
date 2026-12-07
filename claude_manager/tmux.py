@@ -72,13 +72,23 @@ def new_session(session: str, cwd: str, command: list[str]) -> bool:
     return True
 
 
-def new_session_running(session: str, argv: list[str]) -> bool:
+def new_session_running(session: str, argv: list[str], hide_status: bool = True) -> bool:
     """Start a detached session whose pane runs argv directly (it closes when argv exits).
 
-    Used to hold an ssh into a remote session; its own status bar is hidden so only the remote
-    tmux's shows.
+    Used to hold an ssh into a remote session (its own status bar is hidden so only the remote
+    tmux's shows) and to start the manager's own session.
     """
     if _run("new-session", "-d", "-s", session, *argv) is None:
         return False
-    _run("set-option", "-t", f"={session}:", "status", "off")  # -t is a pane target here
+    if hide_status:
+        _run("set-option", "-t", f"={session}:", "status", "off")  # -t is a pane target here
     return True
+
+
+def current_session() -> str | None:
+    """Name of the tmux session this process's pane is in (None outside tmux)."""
+    if not inside_tmux():
+        return None
+    pane = os.environ.get("TMUX_PANE")
+    out = _run("display-message", "-p", *(["-t", pane] if pane else []), "#{session_name}")
+    return out.strip() if out else None
