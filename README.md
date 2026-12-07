@@ -56,7 +56,7 @@ named `cm` if it isn't already running).
 | ← / → on Sort  | sort every section by name or last used (prompt or attach)    |
 | u              | mark a finished session unseen (back to yellow) to revisit later |
 | t              | ask the highlighted session for a time estimate now           |
-| m (or ↑ to ☰ Menu) | settings menu (e.g. turn time estimates on/off)           |
+| m (or ↑ to ☰ Menu) | menu: settings (e.g. time estimates on/off) and Close all sessions |
 | n              | new session: pick a folder (fuzzy search, tab = tree), name it |
 | r              | resume: pick a folder, then one of its past Claude sessions   |
 | f              | fork the highlighted session into a new named session         |
@@ -133,6 +133,16 @@ aren't running, from every project under `~/.claude/projects`. Enter on one resu
 and attach times are recorded in `~/.claude/manager/history.json`, which outlives the per-session
 state files; sessions from before that existed fall back to their transcript's timestamps (and
 have no attach time).
+
+### Closing everything (e.g. before a reboot)
+
+Menu → **Close all sessions…** lists every Claude session on this machine (only local ones, not
+other hosts'). Tick the ones you want back (**All** at the top ticks everything), then choose the
+last line: every `claude-*` tmux session is closed (with Claude and any shells it started) and cm
+quits. The ticked sessions are saved to `~/.config/claude-manager/restore.json`, and the next
+time cm starts it reopens each one under the same name and folder with
+`claude --resume <id>`, then deletes the file. A session with no known conversation comes back
+as a plain shell in its folder.
 
 ### Time estimates
 

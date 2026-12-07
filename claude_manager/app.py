@@ -20,7 +20,7 @@ from textual.screen import ModalScreen, Screen
 from textual.widget import Widget
 from textual.widgets import Static
 
-from . import config, eta, hosts, pickers, pins, prefs, projects, serve, state, tmux, version
+from . import config, eta, hosts, pickers, pins, prefs, projects, restore, serve, state, tmux, version
 
 COLORS = {
     "working": "dodger_blue1",
@@ -437,12 +437,49 @@ class MainScreen(Screen):
         )
 
     async def on_mount(self) -> None:
+        self._restore_closed()
         self.sync_remotes()
         await self.refresh_sessions()
         self._apply_selection()
         self.set_interval(1.0, self.refresh_sessions)
         self.load_recent()
         self.set_interval(30.0, self.load_recent)
+
+    def _restore_closed(self) -> None:
+        """Start the sessions picked in the last "Close all sessions" (if that just happened)."""
+        if not restore.pending():
+            return
+        started, problems = restore.restore()
+        if started:
+            self.notify(f"Resumed {len(started)} session{'s' if len(started) != 1 else ''} from "
+                        f"Close all: {', '.join(started)}", timeout=8)
+        if problems:
+            self.notify("Couldn't resume: " + "; ".join(problems), severity="warning", timeout=12)
+
+    @work(exclusive=True, group="close-all")
+    async def close_all(self) -> None:
+        sessions = serve.sessions()  # fresh, and even if local is hidden in the Hosts row
+        if not sessions:
+            self.notify("No local Claude sessions are running.", timeout=3)
+            return
+        entries = []
+        for name, info in sessions.items():
+            entries.append({
+                "name": name,
+                "cwd": info.get("cwd") or tmux.pane_path(name) or "",
+                "session_id": info.get("session_id"),
+                "status": state.display_status(info),
+            })
+        picked = await self.app.push_screen_wait(CloseAllScreen(entries, self.all_pins()))
+        if picked is None:
+            return
+        restore.save([{k: e[k] for k in ("name", "cwd", "session_id")} for e in picked])
+        failed = restore.close_all([e["name"] for e in entries])
+        if failed:
+            self.notify(f"Couldn't close {', '.join(failed)}", severity="error", timeout=8)
+            await self.refresh_sessions()
+            return
+        self.app.exit(None)
 
     def on_unmount(self) -> None:
         for remote in self.remotes.values():
@@ -888,7 +925,13 @@ class MainScreen(Screen):
         )
 
     def action_open_menu(self) -> None:
-        self.app.push_screen(MenuScreen(self.app.prefs), lambda _: self.call_later(self.refresh_sessions))
+        def done(choice: str | None) -> None:
+            if choice == MenuScreen.CLOSE_ALL:
+                self.close_all()
+            else:
+                self.call_later(self.refresh_sessions)
+
+        self.app.push_screen(MenuScreen(self.app.prefs), done)
 
     # -------------------------------------------------- time estimates
 
@@ -1358,8 +1401,9 @@ class ConfirmScreen(ModalScreen[bool]):
                                    ("y", "bold"), " yes · ", ("n", "bold"), " no"), id="confirm")
 
 
-class MenuScreen(ModalScreen[None]):
-    """Drop-down settings menu. Each entry in prefs.TOGGLES is an on/off option."""
+class MenuScreen(ModalScreen[str | None]):
+    """Drop-down settings menu: the on/off options in prefs.TOGGLES, then actions (dismissed with
+    the action's key)."""
 
     DEFAULT_CSS = """
     MenuScreen { align: left top; background: $background 40%; }
@@ -1373,10 +1417,16 @@ class MenuScreen(ModalScreen[None]):
         Binding("escape,m,q,left,h", "close", priority=True),
     ]
 
+    CLOSE_ALL = "@close_all"
+    ACTIONS = {
+        CLOSE_ALL: ("Close all sessions…", "Close every Claude session on this machine and quit cm "
+                    "(e.g. before a reboot); pick which to resume when cm next starts"),
+    }
+
     def __init__(self, current: dict) -> None:
         super().__init__()
         self.current = current
-        self.keys = list(prefs.TOGGLES)
+        self.keys = list(prefs.TOGGLES) + list(self.ACTIONS)
         self.index = 0
 
     def compose(self) -> ComposeResult:
@@ -1388,15 +1438,21 @@ class MenuScreen(ModalScreen[None]):
     def _draw(self) -> None:
         text = Text("Menu\n", style="bold")
         for i, key in enumerate(self.keys):
+            sel = i == self.index
+            if key in self.ACTIONS:
+                name, desc = self.ACTIONS[key]
+                text.append("▶ " if sel else "  ", style="bold")
+                text.append(name, style="bold reverse" if sel else "bold")
+                text.append(f"\n    {desc}\n", style="dim")
+                continue
             _, name, desc = prefs.TOGGLES[key]
             on = bool(self.current.get(key))
-            sel = i == self.index
             text.append("▶ " if sel else "  ", style="bold")
             text.append("[x] " if on else "[ ] ", style="green3" if on else "grey50")
             text.append(f"{name:<24}", style="bold reverse" if sel else "bold")
             text.append("on\n" if on else "off\n", style="green3" if on else "grey50")
             text.append(f"    {desc}\n", style="dim")
-        text.append("\nenter toggle · esc close", style="dim")
+        text.append("\nenter select · esc close", style="dim")
         self.query_one("#menu", Static).update(text)
 
     def action_move(self, delta: int) -> None:
@@ -1405,11 +1461,99 @@ class MenuScreen(ModalScreen[None]):
 
     def action_toggle(self) -> None:
         key = self.keys[self.index]
+        if key in self.ACTIONS:
+            self.dismiss(key)
+            return
         self.current[key] = not self.current.get(key)
         prefs.save(self.current)
         self._draw()
 
     def action_close(self) -> None:
+        self.dismiss(None)
+
+
+class CloseAllScreen(ModalScreen[list[dict] | None]):
+    """Pick which local sessions to resume next time cm starts, then close them all."""
+
+    DEFAULT_CSS = """
+    CloseAllScreen { align: center middle; background: $background 50%; }
+    #closeall { width: 100; height: auto; max-height: 90%; padding: 0 1;
+                border: round $error; background: $surface; }
+    """
+    BINDINGS = [
+        Binding("up,k", "move(-1)", priority=True),
+        Binding("down,j", "move(1)", priority=True),
+        Binding("enter,space", "choose", priority=True),
+        Binding("escape,q", "cancel", priority=True),
+    ]
+    ALL, GO = "@all", "@go"
+
+    def __init__(self, entries: list[dict], pinned: set[str]) -> None:
+        super().__init__()
+        # pinned first (as in the main list), then by name
+        self.entries = sorted(entries, key=lambda e: (e["name"] not in pinned, e["name"]))
+        self.picked: set[str] = set()
+        self.items = [self.ALL] + [e["name"] for e in self.entries] + [self.GO]
+        self.index = 0
+
+    def compose(self) -> ComposeResult:
+        yield Static(id="closeall")
+
+    def on_mount(self) -> None:
+        self._draw()
+
+    def _draw(self) -> None:
+        n, k = len(self.entries), len(self.picked)
+        text = Text("Close all sessions on this machine\n", style="bold")
+        text.append("Tick the ones to resume the next time cm starts. Everything here gets closed "
+                    "(Claude and any shells it started); conversations are saved.\n\n", style="dim")
+        width = max(len(e["name"]) - len(state.SESSION_PREFIX) for e in self.entries) + 2
+        for i, item in enumerate(self.items):
+            sel = i == self.index
+            text.append("▶ " if sel else "  ", style="bold")
+            if item == self.ALL:
+                on = k == n
+                text.append("[x] " if on else "[-] " if k else "[ ] ", style="green3" if k else "grey50")
+                text.append("All", style=("reverse " if sel else "") + "bold")
+                text.append(f"   {k} of {n} will be resumed\n", style="dim")
+                text.append("\n")
+                continue
+            if item == self.GO:
+                text.append("\n")
+                text.append(f"✗ Close {n} session{'s' if n != 1 else ''} and quit cm",
+                            style=("reverse " if sel else "") + "bold red1")
+                text.append(f"   ({k} to resume)\n" if k else "   (none to resume)\n", style="dim")
+                continue
+            e = next(e for e in self.entries if e["name"] == item)
+            on = item in self.picked
+            text.append("[x] " if on else "[ ] ", style="green3" if on else "grey50")
+            name = item.removeprefix(state.SESSION_PREFIX)
+            text.append(f"{name:<{width}}", style=("reverse " if sel else "") + ("bold" if on else ""))
+            text.append(f"{LABELS.get(e['status'], e['status']):<12}", style=COLORS.get(e["status"], "grey50"))
+            text.append(pickers.short(e["cwd"]) if e["cwd"] else "(folder unknown)", style="dim")
+            if not e.get("session_id"):
+                text.append("  no conversation known: reopens as a shell", style="yellow1")
+            text.append("\n")
+        text.append("\n↑/↓ move · enter tick (or run the last line) · esc cancel", style="dim")
+        self.query_one("#closeall", Static).update(text)
+
+    def action_move(self, delta: int) -> None:
+        self.index = max(0, min(len(self.items) - 1, self.index + delta))
+        self._draw()
+
+    def action_choose(self) -> None:
+        item = self.items[self.index]
+        if item == self.GO:
+            self.dismiss([e for e in self.entries if e["name"] in self.picked])
+            return
+        if item == self.ALL:
+            everything = {e["name"] for e in self.entries}
+            self.picked = set() if self.picked == everything else everything
+        else:
+            self.picked ^= {item}
+        self._draw()
+
+    def action_cancel(self) -> None:
         self.dismiss(None)
 
 

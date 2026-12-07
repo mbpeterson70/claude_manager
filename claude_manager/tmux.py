@@ -67,7 +67,8 @@ def new_session(session: str, cwd: str, command: list[str]) -> bool:
 
     if _run("new-session", "-d", "-s", session, "-c", cwd) is None:
         return False
-    _run("send-keys", "-t", f"={session}:", shlex.join(command), "Enter")
+    if command:
+        _run("send-keys", "-t", f"={session}:", shlex.join(command), "Enter")
     return True
 
 
