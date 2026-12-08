@@ -124,7 +124,12 @@ Enter on a remote session opens a local tmux session (`<host>_claude-<name>`, it
 hidden) running `ssh -t <host> tmux attach`. That's tmux inside tmux: your prefix goes to the
 outer tmux, so **prefix + C** still brings you back to the manager. To send a key to the remote
 tmux, press the prefix twice (e.g. prefix prefix d detaches the remote one, which also closes the
-local wrapper).
+local wrapper). Entering a remote session again reconnects its wrapper, so it always shows the
+session you picked even if the remote tmux client in it was switched elsewhere in the meantime.
+
+The manager only ever switches the terminal that's showing it (`switch-client -c`); left to
+itself, tmux would switch whichever client it judges most recent, which can be another terminal
+or another manager's ssh view.
 
 ### Recent sessions
 

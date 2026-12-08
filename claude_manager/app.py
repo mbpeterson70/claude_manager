@@ -1025,7 +1025,7 @@ class MainScreen(Screen):
         if host == hosts.LOCAL:
             state.mark_checked(session)
             if tmux.inside_tmux():
-                tmux.switch_to(session)
+                self._switch(session)
             else:
                 self.app.exit(session)
             return
@@ -1033,12 +1033,23 @@ class MainScreen(Screen):
         if not tmux.inside_tmux():
             self.app.exit(("ssh", host, session))
             return
-        wrapper = hosts.wrapper_name(host, session)
-        if not tmux.session_exists(wrapper) and not tmux.new_session_running(
-                wrapper, hosts.attach_argv(host, session)):
+        wrapper, argv = hosts.wrapper_name(host, session), hosts.attach_argv(host, session)
+        # An existing wrapper is reconnected rather than reused as is: the remote tmux client in it
+        # can have been moved to another session since (by anything on that host that switches
+        # clients), and the wrapper would then keep showing that one under this session's name.
+        if tmux.session_exists(wrapper):
+            ok = tmux.respawn(wrapper, argv)
+        else:
+            ok = tmux.new_session_running(wrapper, argv)
+        if not ok:
             self.notify(f"Couldn't open a tmux session for {session} on {host}", severity="error")
             return
-        tmux.switch_to(wrapper)
+        self._switch(wrapper)
+
+    def _switch(self, session: str) -> None:
+        if not tmux.switch_to(session):
+            self.notify("No terminal is showing the manager, so there's nothing to switch.",
+                        severity="warning", timeout=4)
 
     # -------------------------------------------------- n / r / f
 

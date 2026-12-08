@@ -39,8 +39,35 @@ def inside_tmux() -> bool:
     return bool(os.environ.get("TMUX"))
 
 
-def switch_to(session: str) -> None:
-    _run("switch-client", "-t", f"={session}")
+def viewing_client(session: str | None = None) -> str | None:
+    """The terminal (tmux client) looking at `session`, by default the session this process runs
+    in; the most recently active one if several, None if nobody is looking."""
+    session = session or current_session()
+    if not session:
+        return None
+    out = _run("list-clients", "-t", f"={session}", "-F", "#{client_activity} #{client_name}") or ""
+    clients = [line.split(" ", 1) for line in out.splitlines() if " " in line]
+    clients.sort(key=lambda c: int(c[0]) if c[0].isdigit() else 0, reverse=True)
+    return clients[0][1] if clients else None
+
+
+def switch_to(session: str) -> bool:
+    """Switch the terminal that's looking at this process's session over to `session`.
+
+    Always names that client: without -c, tmux switches whichever client it judges "best", and
+    when nobody is viewing our session that can be any other terminal on the machine (e.g. the
+    remote end of another manager's ssh view, which then silently shows the wrong session).
+    Returns False, switching nothing, if no terminal is looking at our session.
+    """
+    client = viewing_client()
+    if not client:
+        return False
+    return _run("switch-client", "-c", client, "-t", f"={session}") is not None
+
+
+def respawn(session: str, argv: list[str]) -> bool:
+    """Restart the program in a session's (active) pane, keeping the session itself."""
+    return _run("respawn-pane", "-k", "-t", f"={session}:", *argv) is not None
 
 
 def kill_session(session: str) -> bool:
