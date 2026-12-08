@@ -1,8 +1,10 @@
-"""Pinned sessions: ~/.claude/manager/pins.json, a list of tmux session names.
+"""Pinned sessions: ~/.claude/manager/pins.json, a list of this machine's tmux session names.
 
 Kept by name (not pruned when a session closes) so re-creating a session with the same name
-keeps its pin. Each machine has its own file; the manager shows the union of every connected
-host's pins and writes pin changes to all of them (`cm rpc` op "pin"), so they stay in sync.
+keeps its pin. Pins belong to a host: each machine's file lists only its own sessions, remotes
+report theirs in `cm serve`, and pinning a remote session writes to that host (`cm rpc` op
+"pin"). So a same-named session on another host is pinned separately, and every manager that
+shows a host sees the same pins for it.
 """
 
 from __future__ import annotations
