@@ -1017,6 +1017,49 @@ class MainScreen(Screen):
         await self.rebuild_list(select=row.key)
         self.notify(f"Moved {short} to {groups.title(target)}", timeout=2)
 
+    @work(exclusive=True, group="rename")
+    async def action_rename_session(self) -> None:
+        row = self.current_row()
+        if not row:
+            return
+        host, old = row.host, row.session_name
+        short = old.removeprefix(state.SESSION_PREFIX)
+        taken = self._exists_on(host) or tmux.session_exists
+        name = await self.app.push_screen_wait(pickers.NamePrompt(
+            f"Rename {self._short(row)}", default=short, detail="Its pin and group move with it.",
+            exists=lambda s: s != old and taken(s), verb="rename",
+        ))
+        if not name or name == short:
+            return
+        new = state.SESSION_PREFIX + name
+        if host == hosts.LOCAL:
+            error, told = serve.rename(old, new)
+        else:
+            result = await hosts.rpc(host, {"op": "rename", "session": old, "to": new})
+            error = None if result.get("ok") else result.get("error") or "failed"
+            told = bool(result.get("claude"))
+            if error and error.startswith("unknown op"):
+                error = f"cm on {host} is too old to rename sessions: sync it (Hosts → manage)"
+        if error:
+            self.notify(f"Couldn't rename {self._short(row)}: {error}", severity="error", timeout=6)
+            return
+        if remote := self.remotes.get(host):
+            # Show the change now; the host's next snapshot confirms it.
+            if old in remote.sessions:
+                remote.sessions[new] = remote.sessions.pop(old)
+            if remote.pins is not None and old in remote.pins:
+                remote.pins = (remote.pins - {old}) | {new}
+            if remote.groups and old in remote.groups:
+                remote.groups[new] = remote.groups.pop(old)
+            wrapper = hosts.wrapper_name(host, old)
+            if tmux.session_exists(wrapper):  # its ssh client follows the renamed session already
+                tmux.rename_session(wrapper, hosts.wrapper_name(host, new))
+        await self.refresh_sessions()
+        await self.rebuild_list(select=row_key(host, new))
+        self.notify(f"Renamed {short} to {name}" + ("" if told else
+                    f". Claude wasn't idle at its prompt: type /rename {name} in it to rename "
+                    "its own session too"), timeout=2 if told else 8)
+
     @work(exclusive=True)
     async def action_close_session(self) -> None:
         row = self.current_row()
@@ -1075,6 +1118,7 @@ class MainScreen(Screen):
         status = state.display_status(row.info)
         actions = [
             ("enter", "enter_session", "Attach", True),
+            ("", "rename_session", "Rename…", True),
             ("p", "toggle_pin", "Unpin" if row.key in self.pinned_keys() else "Pin", True),
             ("g", "move_to_group", "Move to group…", True),
             ("u", "mark_unseen", "Mark unseen", status == "checked"),

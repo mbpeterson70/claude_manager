@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 
 from .state import SESSION_PREFIX
+
+_DIM = re.compile(r"\x1b\[2m.*?(?=\x1b\[[0-9;]*m|$)", re.M)
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def _run(*args: str) -> str | None:
@@ -72,6 +76,34 @@ def respawn(session: str, argv: list[str]) -> bool:
 
 def kill_session(session: str) -> bool:
     return _run("kill-session", "-t", f"={session}") is not None
+
+
+def rename_session(session: str, new: str) -> bool:
+    return _run("rename-session", "-t", f"={session}", new) is not None
+
+
+def claude_idle(session: str) -> bool:
+    """True if the session's first pane is Claude sitting at an empty prompt, so typed text lands
+    there and nowhere else (not in a permission prompt, a shell, or half-typed input)."""
+    if (_run("display-message", "-p", "-t", f"={session}:", "#{pane_current_command}") or "").strip() != "claude":
+        return False
+    screen = _run("capture-pane", "-e", "-p", "-t", f"={session}:") or ""
+    # Dim text on the prompt line is Claude's placeholder suggestion, not something typed.
+    screen = _ANSI.sub("", _DIM.sub("", screen))
+    if "esc to interrupt" in screen:  # busy: input would be queued up behind the current turn
+        return False
+    prompts = [line for line in screen.splitlines()[-12:] if line.lstrip().startswith("❯")]
+    return bool(prompts) and prompts[-1].strip() == "❯"
+
+
+def type_line(session: str, text: str) -> bool:
+    """Type text into the session's first pane and press enter."""
+    import time
+
+    if _run("send-keys", "-t", f"={session}:", "-l", text) is None:
+        return False
+    time.sleep(0.3)  # let the TUI take the text (and close its / menu) before enter
+    return _run("send-keys", "-t", f"={session}:", "Enter") is not None
 
 
 def session_exists(session: str) -> bool:

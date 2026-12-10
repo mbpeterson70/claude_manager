@@ -259,10 +259,10 @@ class NamePrompt(ModalScreen[str | None]):
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
 
     def __init__(self, title: str, default: str = "", detail: str = "",
-                 exists: Callable[[str], bool] | None = None) -> None:
+                 exists: Callable[[str], bool] | None = None, verb: str = "create") -> None:
         """exists: checks a full tmux session name (default: does it exist in local tmux)."""
         super().__init__()
-        self.title_text, self.default, self.detail = title, sanitize(default), detail
+        self.title_text, self.default, self.detail, self.verb = title, sanitize(default), detail, verb
         self.exists = exists or tmux.session_exists
 
     def compose(self) -> ComposeResult:
@@ -274,7 +274,7 @@ class NamePrompt(ModalScreen[str | None]):
                 yield Static(state.SESSION_PREFIX, classes="prefix")
                 yield Input(value=self.default, id="name")
             yield Static("", id="error", classes="error")
-            yield Static("enter create · esc cancel", classes="help")
+            yield Static(f"enter {self.verb} · esc cancel", classes="help")
 
     def on_mount(self) -> None:
         self.query_one("#name").focus()

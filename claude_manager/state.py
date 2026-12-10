@@ -24,6 +24,8 @@ WAITING = "waiting"  # blocked on a permission prompt / question
 DONE = "done"
 ENDED = "ended"  # Claude process exited (tmux session may still be alive)
 
+PRUNE_GRACE_S = 10
+
 
 def _path(session: str) -> Path:
     return STATE_DIR / f"{session}.json"
@@ -70,6 +72,27 @@ def mark_checked(session: str) -> None:
     history.record(sid, tmux=session, cwd=cwd, last_attached_at=time.time())
 
 
+def touch(session: str) -> None:
+    """Mark a session's state fresh so prune() leaves it alone for a few seconds."""
+    try:
+        os.utime(_path(session))
+    except OSError:
+        pass
+
+
+def rename(session: str, new: str) -> None:
+    """Move a session's state to its new tmux name (after the tmux session was renamed). A hook
+    that fired in between may have started a file under the new name; its fields win."""
+    with open(STATE_DIR / f".{session}.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        old = load(session)
+        with edit(new) as s:
+            for k, v in old.items():
+                s.setdefault(k, v)
+        _path(session).unlink(missing_ok=True)
+    (STATE_DIR / f".{session}.lock").unlink(missing_ok=True)
+
+
 def mark_unseen(session: str) -> bool:
     """Flag a finished session to come back to: done+checked -> done+unchecked.
 
@@ -97,11 +120,17 @@ def display_status(info: dict) -> str:
 
 
 def prune(live_sessions: set[str]) -> None:
-    """Delete state files for tmux sessions that no longer exist."""
+    """Delete state files for tmux sessions that no longer exist. Files written in the last few
+    seconds are left alone: a session being renamed is briefly gone under its old name before
+    rename() moves its file."""
     if not STATE_DIR.exists():
         return
     for p in STATE_DIR.glob(f"{SESSION_PREFIX}*.json"):
-        if p.stem not in live_sessions:
+        try:
+            recent = time.time() - p.stat().st_mtime < PRUNE_GRACE_S
+        except OSError:
+            continue
+        if p.stem not in live_sessions and not recent:
             p.unlink(missing_ok=True)
             (STATE_DIR / f".{p.stem}.lock").unlink(missing_ok=True)
 

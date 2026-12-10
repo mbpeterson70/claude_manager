@@ -35,6 +35,13 @@ def set_pinned(session: str, pinned: bool) -> None:
     tmp.replace(path)
 
 
+def rename(session: str, new: str) -> None:
+    """Carry a pin over to a session's new name."""
+    if session in load():
+        set_pinned(session, False)
+        set_pinned(new, True)
+
+
 def toggle(session: str) -> bool:
     """Flip a session's pin. Returns True if it's now pinned."""
     pinned = session not in load()

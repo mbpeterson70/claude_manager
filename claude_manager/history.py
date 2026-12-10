@@ -30,6 +30,13 @@ def load() -> dict[str, dict]:
         return {}
 
 
+def rename_tmux(session: str, new: str) -> None:
+    """Point entries recorded under a tmux session's old name at its new one (Recent shows it)."""
+    for session_id, entry in load().items():
+        if entry.get("tmux") == session:
+            record(session_id, tmux=new)
+
+
 def record(session_id: str | None, **fields) -> None:
     """Merge fields into a session's entry (None values are ignored)."""
     if not session_id:

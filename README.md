@@ -50,7 +50,7 @@ does the same from any tmux session. Quitting the manager (q) closes that sessio
 |----------------|---------------------------------------------------------------|
 | ↑ / ↓ (j / k)  | move                                                          |
 | enter          | switch to the session                                         |
-| → / l          | action menu for the highlighted session (all the keys below)  |
+| → / l          | action menu for the highlighted session (all the keys below, plus Rename…: its pin and group move with it, and if Claude is idle at an empty prompt cm types `/rename <name>` into it so Claude's own session name matches) |
 | ← / → on Hosts | pick a host; enter shows/hides its sessions, o shows only it |
 | p              | pin / unpin (pinned sessions are listed first, under "Pinned"; a pin belongs to that session's host) |
 | g              | move to group: Pinned, one of your groups, Other sessions, or a new group |
@@ -110,7 +110,7 @@ Each remote host needs:
 
 For each shown host the manager keeps one `ssh <host> cm serve` running, which streams that
 machine's sessions as JSON when they change, plus a shared ssh control connection (sockets in
-`~/.cache/claude-manager/ssh/`) so actions are quick. Attach, pin, move to group, close, mark unseen, time
+`~/.cache/claude-manager/ssh/`) so actions are quick. Attach, rename, pin, move to group, close, mark unseen, time
 estimates, fork and Recent → resume all work on remote sessions; actions run through
 `ssh <host> cm rpc …`. **n** and **r** start sessions on this machine only, for now.
 

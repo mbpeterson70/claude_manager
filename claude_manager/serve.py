@@ -17,7 +17,7 @@ import re
 import sys
 import time
 
-from . import groups, pins, procs, projects, state, tmux, version
+from . import groups, history, pins, procs, projects, state, tmux, version
 
 PROTOCOL = 1
 HEARTBEAT_S = 5
@@ -103,6 +103,31 @@ def serve(limit: int = 15) -> None:
 
 # ------------------------------------------------------------------ cm rpc
 
+NAME_RE = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def rename(session: str, new: str) -> tuple[str | None, bool]:
+    """Rename a claude-* tmux session, carry its state, pin, group and history over, and, if
+    Claude is idle in it, rename Claude's session too (/rename). Returns (why it couldn't or
+    None, whether Claude was told)."""
+    if not new.startswith(state.SESSION_PREFIX) or not NAME_RE.fullmatch(new.removeprefix(state.SESSION_PREFIX)):
+        return "use letters, digits, - and _ only", False
+    if not tmux.session_exists(session):
+        return f"{session} isn't running", False
+    if tmux.session_exists(new):
+        return f"{new} already exists", False
+    state.touch(session)  # so a `cm serve` pruning in between doesn't drop it
+    if not tmux.rename_session(session, new):
+        return "tmux couldn't rename it", False
+    state.rename(session, new)
+    pins.rename(session, new)
+    groups.rename_member(session, new)
+    history.rename_tmux(session, new)
+    if state.load(new).get("status") == state.WAITING or not tmux.claude_idle(new):
+        return None, False
+    return None, tmux.type_line(new, "/rename " + new.removeprefix(state.SESSION_PREFIX))
+
+
 def rpc(request: dict) -> dict:
     """One action on a session on this machine. Mirrors what the TUI does locally."""
     op = request.get("op")
@@ -120,6 +145,9 @@ def rpc(request: dict) -> dict:
             return {"ok": False, "error": "bad group name"}
         groups.set_member(session, group)
         return {"ok": True}
+    if op == "rename":
+        error, told = rename(session, request.get("to") or "")
+        return {"ok": False, "error": error} if error else {"ok": True, "claude": told}
     if op == "kill":
         return {"ok": tmux.kill_session(session)}
     if op == "launch":

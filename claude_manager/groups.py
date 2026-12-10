@@ -53,6 +53,13 @@ def set_member(session: str, group: str | None) -> None:
     tmp.replace(path)
 
 
+def rename_member(session: str, new: str) -> None:
+    """Carry a session's group over to its new name."""
+    if group := load_members().get(session):
+        set_member(session, None)
+        set_member(new, group)
+
+
 def valid(name: object) -> bool:
     return isinstance(name, str) and bool(name) and not name.startswith("@") and len(name) <= MAX_NAME
 
