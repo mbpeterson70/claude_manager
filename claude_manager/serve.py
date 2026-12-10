@@ -17,7 +17,7 @@ import re
 import sys
 import time
 
-from . import pins, procs, projects, state, tmux, version
+from . import groups, pins, procs, projects, state, tmux, version
 
 PROTOCOL = 1
 HEARTBEAT_S = 5
@@ -67,8 +67,8 @@ def _trim(snapshot: dict[str, dict]) -> dict[str, dict]:
 
 
 def serve(limit: int = 15) -> None:
-    """Print {"v", "now", "version", "sessions", "pins"[, "recent"]} whenever sessions or pins
-    change (and a heartbeat); "recent" is included when it changes."""
+    """Print {"v", "now", "version", "sessions", "pins", "groups"[, "recent"]} whenever sessions,
+    pins or groups change (and a heartbeat); "recent" is included when it changes."""
     version.record()
     commit = version.commit()
     last_sent, last_at = None, 0.0
@@ -78,10 +78,10 @@ def serve(limit: int = 15) -> None:
             now = time.time()
             snap = _trim(sessions())
             msg: dict = {"v": PROTOCOL, "now": now, "version": commit}
-            pinned = sorted(pins.load())
-            body = json.dumps([snap, pinned], sort_keys=True)
+            pinned, members = sorted(pins.load()), groups.load_members()
+            body = json.dumps([snap, pinned, members], sort_keys=True)
             if body != last_sent or now - last_at >= HEARTBEAT_S:
-                msg["sessions"], msg["pins"] = snap, pinned
+                msg["sessions"], msg["pins"], msg["groups"] = snap, pinned, members
             if now - recent_at >= RECENT_EVERY_S:
                 recent_at = now
                 found = [dataclasses.asdict(r) for r in recent(snap, limit)]
@@ -113,6 +113,12 @@ def rpc(request: dict) -> dict:
         return {"ok": state.mark_unseen(session)}
     if op == "pin":
         pins.set_pinned(session, bool(request.get("pinned")))
+        return {"ok": True}
+    if op == "group":
+        group = request.get("group")
+        if group is not None and not groups.valid(group):
+            return {"ok": False, "error": "bad group name"}
+        groups.set_member(session, group)
         return {"ok": True}
     if op == "kill":
         return {"ok": tmux.kill_session(session)}

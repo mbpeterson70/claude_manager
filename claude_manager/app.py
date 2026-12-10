@@ -11,7 +11,6 @@ import textwrap
 import time
 
 from rich.panel import Panel
-from rich.rule import Rule
 from rich.text import Text
 from textual import work
 from textual.app import App, ComposeResult
@@ -21,7 +20,7 @@ from textual.screen import ModalScreen, Screen
 from textual.widget import Widget
 from textual.widgets import Static
 
-from . import config, eta, hosts, pickers, pins, prefs, projects, restore, serve, state, tmux, version
+from . import config, eta, groups, hosts, pickers, pins, prefs, projects, restore, serve, state, tmux, version
 
 COLORS = {
     "working": "dodger_blue1",
@@ -246,6 +245,38 @@ class SortBar(Widget):
         return text
 
 
+class GroupHeader(Widget):
+    """Selectable section title (Pinned, a named group, Other sessions): enter shows/hides its
+    sessions. Collapsed, it shows one status dot per session so a red one still stands out."""
+
+    DEFAULT_CSS = """
+    GroupHeader { height: 1; padding: 0 1; }
+    GroupHeader.-selected { background: $boost; }
+    """
+
+    def __init__(self, group: str, rows: list[SessionRow], collapsed: bool) -> None:
+        super().__init__()
+        self.group, self.rows, self.collapsed = group, rows, collapsed
+        self.selected = False
+
+    def set_selected(self, selected: bool) -> None:
+        self.selected = selected
+        self.set_class(selected, "-selected")
+        self.refresh()
+
+    def render(self):
+        text = Text(no_wrap=True, overflow="ellipsis")
+        text.append("▶ " if self.selected else "  ", style="bold")
+        text.append(("▸ " if self.collapsed else "▾ ") + f"{groups.title(self.group)} ({len(self.rows)}) ",
+                    style="bold" if self.selected or self.collapsed else "grey50")
+        if self.collapsed:
+            for row in self.rows:
+                text.append("●", style=COLORS[state.display_status(row.info)])
+            text.append(" ")
+        text.append("─" * max(0, self.size.width - text.cell_len - 2), style="grey50")
+        return text
+
+
 class RecentHeader(Widget):
     """Selectable divider that expands/collapses the Recent (not running) list."""
 
@@ -389,7 +420,6 @@ class MainScreen(Screen):
     #list { height: auto; max-height: 60%; }
     #help { height: 1; padding: 0 1; color: $text-muted; dock: bottom; }
     #empty { padding: 1 2; color: $text-muted; }
-    .section { height: 1; padding: 0 1; }
     """
     BINDINGS = [
         Binding("up,k", "move(-1)", "Up", priority=True),
@@ -398,6 +428,7 @@ class MainScreen(Screen):
         Binding("right,l", "right", "Actions", priority=True),
         Binding("left,h", "left", "Left", priority=True),
         Binding("p", "toggle_pin", "Pin"),
+        Binding("g", "move_to_group", "Group"),
         Binding("d", "close_session", "Close"),
         Binding("u", "mark_unseen", "Mark unseen"),
         Binding("t", "ask_eta", "Time estimate"),
@@ -413,7 +444,8 @@ class MainScreen(Screen):
     def __init__(self, cfg: dict) -> None:
         super().__init__()
         self.cfg = cfg
-        self.rows: list[SessionRow] = []  # running sessions
+        self.rows: list[SessionRow] = []  # running sessions (those in collapsed groups too, hidden)
+        self.group_headers: list[GroupHeader] = []
         self.items: list[Widget] = []  # everything selectable, in screen order (index points here)
         self.local_sessions: dict[str, dict] = {}
         self.local_recent: list[projects.RecentSession] = []
@@ -434,7 +466,7 @@ class MainScreen(Screen):
         yield scroll
         yield DetailPanel(int(self.cfg["preview_lines"]))
         yield Static(
-            "↑/↓ move · enter attach · → actions · p pin · d close · u unseen · t eta · n new · r resume · f fork · m menu · q quit", id="help"
+            "↑/↓ move · enter attach · → actions · p pin · g group · d close · u unseen · t eta · n new · r resume · f fork · m menu · q quit", id="help"
         )
 
     async def on_mount(self) -> None:
@@ -593,6 +625,8 @@ class MainScreen(Screen):
             self._maybe_ask_eta(row, info)
             info["_eta"], info["_eta_detail"] = self._eta_text(row.key, info)
             row.set_info(info)
+        for header in self.group_headers:
+            header.refresh()
         self._update_detail()
 
     # ---- recent (not running) sessions
@@ -633,12 +667,16 @@ class MainScreen(Screen):
             entries = sorted(entries, key=used, reverse=True)
         else:
             entries = sorted(entries, key=lambda e: (e[1], order.get(e[0], 99)))
-        pinned = self.pinned_keys()
-        top = [row_key(h, n) for h, n, _ in entries if row_key(h, n) in pinned]
-        rest = [row_key(h, n) for h, n, _ in entries if row_key(h, n) not in pinned]
+        pinned, members, p = self.pinned_keys(), self.group_members(), self.app.prefs
+        if groups.learn(p, members.values()):  # a group first seen on some host
+            prefs.save(p)
+        sections: dict[str, list[str]] = {g: [] for g in groups.order(p)}
+        for h, n, _ in entries:
+            key = row_key(h, n)
+            sections[groups.of(p, members.get(key), key in pinned)].append(key)
         recent = tuple(f"{h}:{r.session_id}" for h, r in self.recent_shown())
-        return (tuple(top + rest), len(top), recent, self._recent_expanded(), self._sort(),
-                tuple(self.shown_hosts()), self.host_width())
+        return (tuple((g, tuple(keys)) for g, keys in sections.items()), tuple(sorted(groups.collapsed(p))),
+                recent, self._recent_expanded(), self._sort(), tuple(self.shown_hosts()), self.host_width())
 
     @staticmethod
     def _key(item: Widget | None) -> str | None:
@@ -650,6 +688,8 @@ class MainScreen(Screen):
             return "@recent"
         if isinstance(item, SortBar):
             return "@sort"
+        if isinstance(item, GroupHeader):
+            return f"@g:{item.group}"
         if isinstance(item, RecentRow):
             return f"@r:{item.host}:{item.recent.session_id}"
         return None
@@ -657,18 +697,34 @@ class MainScreen(Screen):
     async def _rebuild(self, entries: list[tuple[str, str, dict]], select: str | None = None) -> None:
         current = select or self._key(self.current_item())
         self.shown_layout = self._layout(entries)
-        keys, n_pinned = list(self.shown_layout[0]), self.shown_layout[1]
+        sections = self.shown_layout[0]
+        # With everything in Other sessions there's nothing to tell apart: no headers (so no folding).
+        headed = any(keys for g, keys in sections if g != groups.OTHER)
+        folded = set(self.shown_layout[1]) if headed else set()
         width = self.host_width()
         container = self.query_one("#list", VerticalScroll)
         await container.remove_children()
-        self.rows = [SessionRow(*k.split("\t", 1), host_width=width) for k in keys]
+        self.rows, self.group_headers = [], []
+        widgets: list[Widget] = []  # everything mounted, in order
+        visible: list[Widget] = []  # the selectable ones (rows in folded groups are mounted hidden)
+        for group, keys in sections:
+            if not keys:
+                continue
+            rows = [SessionRow(*k.split("\t", 1), host_width=width) for k in keys]
+            self.rows += rows
+            if headed:
+                header = GroupHeader(group, rows, group in folded)
+                self.group_headers.append(header)
+                widgets.append(header)
+                visible.append(header)
+            for row in rows:
+                row.display = group not in folded
+            widgets += rows
+            if group not in folded:
+                visible += rows
         self.sort_bar = SortBar(self._sort())
         old_bar, self.hosts_bar = self.hosts_bar, HostsBar(self)  # removed widgets can't be remounted
         self.hosts_bar.cursor = old_bar.cursor
-        widgets: list[Widget] = list(self.rows)
-        if n_pinned:
-            widgets.insert(0, Static(Rule("Pinned", align="left", style="grey50"), classes="section"))
-            widgets.insert(n_pinned + 1, Static(Rule("Other sessions", align="left", style="grey50"), classes="section"))
         if not self.rows:
             msg = ("No hosts shown (pick one in the Hosts row)" if not self.shown_hosts()
                    else "No tmux sessions named claude-* (press n to start one)")
@@ -677,7 +733,7 @@ class MainScreen(Screen):
         self.recent_header = RecentHeader(len(recent), self._recent_expanded())
         self.recent_rows = [RecentRow(h, r, width) for h, r in recent] if self._recent_expanded() else []
         await container.mount_all([self.hosts_bar, self.sort_bar, *widgets, self.recent_header, *self.recent_rows])
-        self.items = [self.hosts_bar, self.sort_bar, *self.rows, self.recent_header, *self.recent_rows]
+        self.items = [self.hosts_bar, self.sort_bar, *visible, self.recent_header, *self.recent_rows]
         keys = [self._key(i) for i in self.items]
         if self.want_select in keys:
             current, self.want_select = self.want_select, None
@@ -713,6 +769,9 @@ class MainScreen(Screen):
                                     "(your last prompt or attach)")
         elif isinstance(item, HostsBar):
             panel.show_recent(None, self._host_hint())
+        elif isinstance(item, GroupHeader):
+            panel.show_recent(None, "enter/→ show or hide this group's sessions · g on a session moves "
+                                    "it to another group · m → Reorder groups")
         else:
             panel.show(self.current_row(), show_host=multi)
 
@@ -737,6 +796,8 @@ class MainScreen(Screen):
             self.call_later(self.cycle_sort, 1)
         elif isinstance(item, RecentHeader):
             self.call_later(self.toggle_recent)
+        elif isinstance(item, GroupHeader):
+            self.call_later(self.toggle_group, item.group)
         elif isinstance(item, RecentRow):
             self.action_resume_recent()
         elif row := self.current_row():
@@ -746,6 +807,11 @@ class MainScreen(Screen):
         self.app.prefs["recent_expanded"] = not self._recent_expanded()
         prefs.save(self.app.prefs)
         await self.rebuild_list(select="@recent")
+
+    async def toggle_group(self, group: str) -> None:
+        groups.set_collapsed(self.app.prefs, group, group not in groups.collapsed(self.app.prefs))
+        prefs.save(self.app.prefs)
+        await self.rebuild_list(select=f"@g:{group}")
 
     async def cycle_sort(self, step: int) -> None:
         keys = list(SORTS)
@@ -836,38 +902,120 @@ class MainScreen(Screen):
                 found |= {row_key(host, n) for n in remote.pins}
         return found
 
+    def group_members(self) -> dict[str, str]:
+        """{row_key(host, session): group} for every session in a named group. Like pins, each
+        host's groups.json lists its own sessions (remotes report theirs in `cm serve`)."""
+        found = {row_key(hosts.LOCAL, n): g for n, g in groups.load_members().items()}
+        for host, remote in self.remotes.items():
+            found |= {row_key(host, n): g for n, g in (remote.groups or {}).items()}
+        return found
+
+    async def _set_group(self, host: str, session: str, group: str | None) -> bool:
+        """Put a session in a named group (None: in no group) on its host. False (after saying
+        why) if it couldn't. Doesn't redraw."""
+        if host == hosts.LOCAL:
+            groups.set_member(session, group)
+            return True
+        remote = self.remotes.get(host)
+        if not remote or remote.status != "connected":
+            self.notify(f"Can't change groups on {host}: not connected", severity="warning", timeout=4)
+            return False
+        if remote.groups is None:
+            self.notify(f"cm on {host} is too old to keep groups: sync it (Hosts → manage)",
+                        severity="warning", timeout=5)
+            return False
+        result = await hosts.rpc(host, {"op": "group", "session": session, "group": group})
+        if not result.get("ok"):
+            self.notify(f"Couldn't change the group on {host}: {result.get('error') or 'failed'}",
+                        severity="warning", timeout=5)
+            return False
+        # Show the change now; the host's next snapshot confirms it.
+        if group:
+            remote.groups[session] = group
+        else:
+            remote.groups.pop(session, None)
+        return True
+
+    async def delete_group(self, group: str) -> None:
+        """Take every session out of `group` (on its host) and drop it from the order. Sessions on
+        hosts that aren't connected keep it, so it comes back when they show up."""
+        for key, g in self.group_members().items():
+            if g == group:
+                await self._set_group(*key.split("\t", 1), None)
+        groups.remove(self.app.prefs, group)
+        prefs.save(self.app.prefs)
+
+    async def _set_pin(self, row: SessionRow, pinned: bool) -> bool:
+        """Pin or unpin a session on its host and redraw. False (after saying why) if it couldn't."""
+        name = row.session_name
+        if row.local:
+            pins.set_pinned(name, pinned)
+            await self.rebuild_list(select=row.key)
+            return True
+        remote = self.remotes.get(row.host)
+        if not remote or remote.status != "connected":
+            self.notify(f"Can't change pins on {row.host}: not connected", severity="warning", timeout=4)
+            return False
+        if remote.pins is None:
+            self.notify(f"cm on {row.host} is too old to keep pins: sync it (Hosts → manage)",
+                        severity="warning", timeout=5)
+            return False
+        # Show the change now; the host's next snapshot confirms it.
+        (remote.pins.add if pinned else remote.pins.discard)(name)
+        await self.rebuild_list(select=row.key)
+        result = await hosts.rpc(row.host, {"op": "pin", "session": name, "pinned": pinned})
+        if not result.get("ok"):
+            if remote.pins is not None:
+                (remote.pins.discard if pinned else remote.pins.add)(name)
+            await self.rebuild_list(select=row.key)
+            self.notify(f"Couldn't update the pin on {row.host}: {result.get('error') or 'failed'}",
+                        severity="warning", timeout=5)
+            return False
+        return True
+
     @work(group="pins")
     async def action_toggle_pin(self) -> None:
         row = self.current_row()
         if not row:
             return
-        name, short = row.session_name, self._short(row)
         now_pinned = row.key not in self.pinned_keys()
-        verb = "Pinned" if now_pinned else "Unpinned"
-        if row.local:
-            pins.set_pinned(name, now_pinned)
-            await self.rebuild_list(select=row.key)
-            self.notify(f"{verb} {short}", timeout=2)
+        if not await self._set_pin(row, now_pinned):
             return
-        remote = self.remotes.get(row.host)
-        if not remote or remote.status != "connected":
-            self.notify(f"Can't change pins on {row.host}: not connected", severity="warning", timeout=4)
+        if now_pinned and row.key in self.group_members():
+            # pinning moves it out of its named group, so unpinning lands it in Other
+            await self._set_group(row.host, row.session_name, None)
+        self.notify(f"{'Pinned' if now_pinned else 'Unpinned'} {self._short(row)}", timeout=2)
+
+    @work(exclusive=True, group="move-group")
+    async def action_move_to_group(self) -> None:
+        row = self.current_row()
+        if not row:
             return
-        if remote.pins is None:
-            self.notify(f"cm on {row.host} is too old to keep pins: sync it (Hosts → manage)",
-                        severity="warning", timeout=5)
+        p, short = self.app.prefs, self._short(row)
+        pinned, member = row.key in self.pinned_keys(), self.group_members().get(row.key)
+        current = groups.of(p, member, pinned)
+        choices = [(str(i + 1) if i < 9 else "", g, ("✓ " if g == current else "  ") + groups.title(g)[:26],
+                    g != current) for i, g in enumerate(groups.order(p))]
+        choices.append(("n", "@new", "  New group…", True))
+        top = row.region.y + 1 if row.region.height else 2
+        target = await self.app.push_screen_wait(ActionMenu(f"Move {short} to", choices, top))
+        if not target or target == current:
             return
-        # Show the change now; the host's next snapshot confirms it.
-        (remote.pins.add if now_pinned else remote.pins.discard)(name)
+        if target == "@new":
+            target = await self.app.push_screen_wait(GroupNamePrompt(p, short))
+            if not target:
+                return
+        named = None if target in groups.TITLES else target
+        if member != named and not await self._set_group(row.host, row.session_name, named):
+            return
+        if pinned != (target == groups.PINNED) and not await self._set_pin(row, not pinned):
+            return
+        if named:
+            groups.add(p, named)
+        groups.set_collapsed(p, target, False)  # so you can see where it went
+        prefs.save(p)
         await self.rebuild_list(select=row.key)
-        self.notify(f"{verb} {short}", timeout=2)
-        result = await hosts.rpc(row.host, {"op": "pin", "session": name, "pinned": now_pinned})
-        if not result.get("ok"):
-            if remote.pins is not None:
-                (remote.pins.discard if now_pinned else remote.pins.add)(name)
-            await self.rebuild_list(select=row.key)
-            self.notify(f"Couldn't update the pin on {row.host}: {result.get('error') or 'failed'}",
-                        severity="warning", timeout=5)
+        self.notify(f"Moved {short} to {groups.title(target)}", timeout=2)
 
     @work(exclusive=True)
     async def action_close_session(self) -> None:
@@ -907,6 +1055,9 @@ class MainScreen(Screen):
         if isinstance(item, RecentHeader):
             self.call_later(self.toggle_recent)
             return
+        if isinstance(item, GroupHeader):
+            self.call_later(self.toggle_group, item.group)
+            return
         if isinstance(item, RecentRow):
             actions = [
                 ("enter", "resume_recent", "Resume in a new tmux session", True),
@@ -925,6 +1076,7 @@ class MainScreen(Screen):
         actions = [
             ("enter", "enter_session", "Attach", True),
             ("p", "toggle_pin", "Unpin" if row.key in self.pinned_keys() else "Pin", True),
+            ("g", "move_to_group", "Move to group…", True),
             ("u", "mark_unseen", "Mark unseen", status == "checked"),
             ("t", "ask_eta", "Ask for a time estimate",
              self._eta_enabled() and status in ("working", "background", "waiting")),
@@ -941,6 +1093,9 @@ class MainScreen(Screen):
         def done(choice: str | None) -> None:
             if choice == MenuScreen.CLOSE_ALL:
                 self.close_all()
+            elif choice == MenuScreen.REORDER:
+                self.app.push_screen(GroupOrderScreen(self),
+                                     lambda _: self.call_later(self.refresh_sessions, True))
             else:
                 self.call_later(self.refresh_sessions)
 
@@ -1441,8 +1596,11 @@ class MenuScreen(ModalScreen[str | None]):
         Binding("escape,m,q,left,h", "close", priority=True),
     ]
 
+    REORDER = "@reorder_groups"
     CLOSE_ALL = "@close_all"
     ACTIONS = {
+        REORDER: ("Reorder groups…", "Change the order of Pinned, your groups and Other sessions, "
+                  "or delete a group"),
         CLOSE_ALL: ("Close all sessions…", "Close every Claude session on this machine and quit cm "
                     "(e.g. before a reboot); pick which to resume when cm next starts"),
     }
@@ -1490,6 +1648,122 @@ class MenuScreen(ModalScreen[str | None]):
             return
         self.current[key] = not self.current.get(key)
         prefs.save(self.current)
+        self._draw()
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
+class GroupNamePrompt(ModalScreen[str | None]):
+    """Name a new group (from Move to group → New group…)."""
+
+    DEFAULT_CSS = pickers.DIALOG_CSS.format(name="GroupNamePrompt")
+    BINDINGS = [Binding("escape", "cancel", priority=True)]
+
+    def __init__(self, current: dict, session: str) -> None:
+        super().__init__()
+        self.current, self.session = current, session
+
+    def compose(self) -> ComposeResult:
+        from textual.containers import Vertical
+        from textual.widgets import Input
+
+        with Vertical():
+            yield Static(f"New group for {self.session}", classes="title")
+            yield Input(placeholder="group name", id="name")
+            yield Static("", id="error", classes="error")
+            yield Static("enter create · esc cancel", classes="help")
+
+    def on_mount(self) -> None:
+        self.query_one("#name").focus()
+
+    def on_input_submitted(self, event) -> None:
+        name = event.value.strip()
+        if error := groups.name_error(self.current, name):
+            self.query_one("#error", Static).update(error)
+        else:
+            self.dismiss(name)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class GroupOrderScreen(ModalScreen[None]):
+    """Menu → Reorder groups (this manager's order). Changes are saved as they're made."""
+
+    DEFAULT_CSS = """
+    GroupOrderScreen { align: left top; background: $background 40%; }
+    #order { width: 72; height: auto; margin: 1 0 0 1; padding: 0 1;
+             border: round $accent; background: $surface; }
+    """
+    BINDINGS = [
+        Binding("up,k", "move(-1)", priority=True),
+        Binding("down,j", "move(1)", priority=True),
+        Binding("shift+up,K", "shift(-1)", priority=True),
+        Binding("shift+down,J", "shift(1)", priority=True),
+        Binding("enter,space", "grab", priority=True),
+        Binding("d", "delete", priority=True),
+        Binding("escape,m,q,left,h", "close", priority=True),
+    ]
+
+    def __init__(self, main: MainScreen) -> None:
+        super().__init__()
+        self.main, self.current = main, main.app.prefs
+        self.index = 0
+        self.holding = False  # enter picks the group up: ↑/↓ then move it until enter again
+
+    def compose(self) -> ComposeResult:
+        yield Static(id="order")
+
+    def on_mount(self) -> None:
+        self._draw()
+
+    def _draw(self) -> None:
+        order = groups.order(self.current)
+        self.index = max(0, min(self.index, len(order) - 1))
+        members = list(self.main.group_members().values())
+        text = Text("Reorder groups\n", style="bold")
+        for i, g in enumerate(order):
+            sel = i == self.index
+            text.append(("▶ " if not self.holding else "↕ ") if sel else "  ", style="bold")
+            text.append(f"{groups.title(g):<32}", style=("reverse " if sel else "") + "bold")
+            if g in groups.TITLES:
+                text.append("built in", style="dim")
+            else:
+                n = members.count(g)
+                text.append(f"{n} session{'s' if n != 1 else ''}", style="dim")
+            text.append("\n")
+        text.append("\n" + ("↑/↓ move it · enter drop" if self.holding else
+                            "enter pick up (then ↑/↓) · shift+↑/↓ move · d delete group · esc done"),
+                    style="dim")
+        self.query_one("#order", Static).update(text)
+
+    def action_move(self, delta: int) -> None:
+        if self.holding:
+            self.action_shift(delta)
+            return
+        self.index += delta
+        self._draw()
+
+    def action_shift(self, delta: int) -> None:
+        groups.move(self.current, groups.order(self.current)[self.index], delta)
+        prefs.save(self.current)
+        self.index += delta
+        self._draw()
+
+    def action_grab(self) -> None:
+        self.holding = not self.holding
+        self._draw()
+
+    @work(exclusive=True, group="delete-group")
+    async def action_delete(self) -> None:
+        group = groups.order(self.current)[self.index]
+        if group in groups.TITLES:
+            self.notify("Pinned and Other sessions are built in; they can only be moved.", timeout=3)
+            return
+        await self.main.delete_group(group)
+        self.holding = False
+        self.notify(f"Deleted {group}; its sessions are back in Other sessions", timeout=3)
         self._draw()
 
     def action_close(self) -> None:

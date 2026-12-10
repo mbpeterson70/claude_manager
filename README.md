@@ -53,11 +53,13 @@ does the same from any tmux session. Quitting the manager (q) closes that sessio
 | → / l          | action menu for the highlighted session (all the keys below)  |
 | ← / → on Hosts | pick a host; enter shows/hides its sessions, o shows only it |
 | p              | pin / unpin (pinned sessions are listed first, under "Pinned"; a pin belongs to that session's host) |
+| g              | move to group: Pinned, one of your groups, Other sessions, or a new group |
+| enter on a group title | show / hide that group's sessions (hidden, it shows one status dot per session) |
 | d              | close the session (kills its tmux session; asks first)        |
 | ← / → on Sort  | sort every section by name or last used (prompt or attach)    |
 | u              | mark a finished session unseen (back to yellow) to revisit later |
 | t              | ask the highlighted session for a time estimate now           |
-| m (or ↑ to ☰ Menu) | menu: settings (e.g. time estimates on/off) and Close all sessions |
+| m (or ↑ to ☰ Menu) | menu: settings (e.g. time estimates on/off), Reorder groups and Close all sessions |
 | n              | new session: pick a folder (fuzzy search, tab = tree), name it |
 | r              | resume: pick a folder, then one of its past Claude sessions   |
 | f              | fork the highlighted session into a new named session         |
@@ -108,7 +110,7 @@ Each remote host needs:
 
 For each shown host the manager keeps one `ssh <host> cm serve` running, which streams that
 machine's sessions as JSON when they change, plus a shared ssh control connection (sockets in
-`~/.cache/claude-manager/ssh/`) so actions are quick. Attach, pin, close, mark unseen, time
+`~/.cache/claude-manager/ssh/`) so actions are quick. Attach, pin, move to group, close, mark unseen, time
 estimates, fork and Recent → resume all work on remote sessions; actions run through
 `ssh <host> cm rpc …`. **n** and **r** start sessions on this machine only, for now.
 
@@ -130,6 +132,23 @@ session you picked even if the remote tmux client in it was switched elsewhere i
 The manager only ever switches the terminal that's showing it (`switch-client -c`); left to
 itself, tmux would switch whichever client it judges most recent, which can be another terminal
 or another manager's ssh view.
+
+### Groups
+
+Running sessions are listed in groups: **Pinned**, any groups you make, and **Other sessions**.
+Press **g** on a session (or pick *Move to group…* from →) to move it to another group or to a new
+one. Enter on a group's title hides or shows its sessions. Menu → **Reorder groups…** changes the
+order (enter picks a group up, ↑/↓ moves it; or shift+↑/↓) and **d** deletes a group (its sessions
+go back to Other sessions). With every session in Other, no titles are shown.
+
+Groups belong to the session's host, like pins: each machine's `~/.claude/manager/groups.json`
+records which of its sessions are in which group, moving a remote session writes to that host, and
+every manager showing a host sees the same groups for it (a group first seen on a host is added
+just above Other). Like pins, a re-created session with the same name goes back to its group.
+Moving a session to Pinned pins it, moving it out unpins it, and a pinned session shows in Pinned
+whatever its group. The order of groups and which are hidden belong to each manager, saved in
+its `~/.config/claude-manager/prefs.json`. Deleting a group takes the sessions out of it on every
+connected host; a host that isn't connected keeps it, so the group comes back when it connects.
 
 ### Recent sessions
 
