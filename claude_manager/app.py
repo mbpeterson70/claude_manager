@@ -458,6 +458,7 @@ class MainScreen(Screen):
         self.eta_inflight: set[str] = set()
         self.shown_layout: tuple = ()
         self.want_select: str | None = None  # select this row once it shows up (remote launches)
+        self.dir_cache: dict = {}  # {host: folders} for the n / r folder picker
 
     def compose(self) -> ComposeResult:
         yield Static(id="title")
@@ -1271,26 +1272,33 @@ class MainScreen(Screen):
     # -------------------------------------------------- n / r / f
 
     def _dir_picker(self, title: str) -> pickers.DirPicker:
-        return pickers.DirPicker(title, list(self.cfg["search_roots"]), int(self.cfg["search_depth"]))
+        def mark(host: str) -> tuple[str, str] | None:
+            remote = self.remotes.get(host)
+            return HOST_STATUS[remote.status] if remote else None
+
+        return pickers.DirPicker(title, list(self.cfg["search_roots"]), int(self.cfg["search_depth"]),
+                                 self.host_names(), self.dir_cache, mark)
 
     @work(exclusive=True)
     async def action_new_session(self) -> None:
-        directory = await self.app.push_screen_wait(self._dir_picker("New Claude session (this machine): choose a folder"))
-        if not directory:
+        picked = await self.app.push_screen_wait(self._dir_picker("New Claude session: choose a folder"))
+        if not picked:
             return
+        host, directory = picked
         name = await self.app.push_screen_wait(
             pickers.NamePrompt("Name the new session", default=os.path.basename(directory),
-                               detail=f"in {pickers.short(directory)}")
+                               detail=self._in(host, directory), exists=self._exists_on(host))
         )
         if name:
-            await self.launch(hosts.LOCAL, name, directory, ["claude", "--name", name])
+            await self.launch(host, name, directory, ["claude", "--name", name])
 
     @work(exclusive=True)
     async def action_resume_session(self) -> None:
-        directory = await self.app.push_screen_wait(self._dir_picker("Resume a Claude session (this machine): choose its folder"))
-        if not directory:
+        picked = await self.app.push_screen_wait(self._dir_picker("Resume a Claude session: choose its folder"))
+        if not picked:
             return
-        past = await self.app.push_screen_wait(pickers.SessionPicker(directory))
+        host, directory = picked
+        past = await self.app.push_screen_wait(pickers.SessionPicker(directory, host))
         if past is None:
             return
         if past == pickers.OWN_PICKER:
@@ -1300,10 +1308,10 @@ class MainScreen(Screen):
             command = ["claude", "--resume", past.session_id]
         name = await self.app.push_screen_wait(
             pickers.NamePrompt("Name the tmux session", default=default,
-                               detail=f"in {pickers.short(directory)}")
+                               detail=self._in(host, directory), exists=self._exists_on(host))
         )
         if name:
-            await self.launch(hosts.LOCAL, name, directory, command)
+            await self.launch(host, name, directory, command)
 
     @work(exclusive=True)
     async def action_fork_session(self) -> None:
@@ -1860,10 +1868,7 @@ class SearchScreen(ModalScreen[tuple[str, dict] | None]):
             reply = await hosts.rpc(host, {"op": "search", "terms": stems, "limit": self.PER_HOST}, timeout=90)
             if reply.get("ok"):
                 return host, reply.get("candidates") or [], None
-            error = reply.get("error") or "failed"
-            if error in ("bad session name",) or error.startswith("unknown op"):
-                error = "cm there is too old: sync it (Hosts → manage)"
-            return host, [], error
+            return host, [], hosts.rpc_error(reply)
 
         found, problems = [], []
         for host, cands, error in await asyncio.gather(*(one(h) for h in targets)):

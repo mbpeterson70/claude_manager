@@ -60,8 +60,8 @@ does the same from any tmux session. Quitting the manager (q) closes that sessio
 | u              | mark a finished session unseen (back to yellow) to revisit later |
 | t              | ask the highlighted session for a time estimate now           |
 | m (or ↑ to ☰ Menu) | menu: settings (e.g. time estimates on/off), Search sessions by description, Reorder groups and Close all sessions |
-| n              | new session: pick a folder (fuzzy search, tab = tree), name it |
-| r              | resume: pick a folder, then one of its past Claude sessions   |
+| n              | new session: pick a folder (fuzzy search, tab = tree), name it; ↑ from the top folder picks another host |
+| r              | resume: pick a folder, then one of its past Claude sessions (on any host, as for n) |
 | f              | fork the highlighted session into a new named session         |
 | q              | quit                                                          |
 | prefix + L     | (tmux) back to the last session                               |
@@ -114,7 +114,9 @@ For each shown host the manager keeps one `ssh <host> cm serve` running, which s
 machine's sessions as JSON when they change, plus a shared ssh control connection (sockets in
 `~/.cache/claude-manager/ssh/`) so actions are quick. Attach, rename, pin, move to group, close, mark unseen, time
 estimates, fork and Recent → resume all work on remote sessions; actions run through
-`ssh <host> cm rpc …`. **n** and **r** start sessions on this machine only, for now.
+`ssh <host> cm rpc …`. **n** and **r** start on this machine; press ↑ from the top folder to
+reach the Host row and ←/→ to pick another host, whose folders and past sessions are then
+listed (tab's tree browsing is for this machine only).
 
 **Keeping hosts up to date.** Each machine records where its cm checkout lives in
 `~/.config/claude-manager/install.json` (written by `cm`, `cm serve` and `cm install`). Manage

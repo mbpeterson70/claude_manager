@@ -17,7 +17,7 @@ from textual.screen import ModalScreen
 from textual.widgets import DirectoryTree, Input, OptionList, Static
 from textual.widgets.option_list import Option
 
-from . import projects, state, tmux
+from . import hosts, projects, state, tmux
 
 HOME = str(Path.home())
 NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -34,8 +34,8 @@ DIALOG_CSS = """
 """
 
 
-def short(path: str) -> str:
-    return "~" + path[len(HOME):] if path == HOME or path.startswith(HOME + "/") else path
+def short(path: str, home: str = HOME) -> str:
+    return "~" + path[len(home):] if path == home or path.startswith(home + "/") else path
 
 
 def sanitize(name: str) -> str:
@@ -67,7 +67,7 @@ class DirTree(DirectoryTree):
     def action_choose(self) -> None:
         node = self.cursor_node
         if node and node.data:
-            self.screen.dismiss(str(node.data.path))
+            self.screen.choose_tree(str(node.data.path))
 
     def action_expand(self) -> None:
         node = self.cursor_node
@@ -84,11 +84,14 @@ class DirTree(DirectoryTree):
             self.move_cursor(node.parent)
 
 
-class DirPicker(ModalScreen[str | None]):
-    """Fuzzy-search directories (recent Claude projects first), or browse a tree (tab)."""
+class DirPicker(ModalScreen[tuple[str, str] | None]):
+    """Fuzzy-search directories (recent Claude projects first), or browse a tree (tab). With more
+    than one host, a Hosts row above the search box (↑ from the top result) picks which machine's
+    folders to list. Returns (host, folder)."""
 
     DEFAULT_CSS = DIALOG_CSS.format(name="DirPicker") + """
     DirPicker OptionList, DirPicker DirTree { height: 20; border: none; }
+    DirPicker #hosts { padding-bottom: 1; }
     """
     BINDINGS = [
         Binding("escape", "cancel", "Cancel"),
@@ -97,16 +100,27 @@ class DirPicker(ModalScreen[str | None]):
         Binding("up", "move(-1)", show=False),
     ]
 
-    def __init__(self, title: str, roots: list[str], depth: int) -> None:
+    def __init__(self, title: str, roots: list[str], depth: int, host_names: list[str] | None = None,
+                 cache: dict | None = None, host_mark: Callable[[str], tuple[str, str] | None] | None = None) -> None:
+        """cache: {host: (home, recent, all dirs)} kept by the caller, so reopening is instant
+        (and refreshed). host_mark: a host's connection mark and its color, if any."""
         super().__init__()
         self.title_text = title
         self.roots, self.depth = roots, depth
-        self.recent: list[str] = []
-        self.all_dirs: list[str] = []
+        self.host_names = host_names or [hosts.LOCAL]
+        self.host = self.host_names[0]
+        self.cache = cache if cache is not None else {}
+        self.host_mark = host_mark or (lambda host: None)
+        self.on_hosts = False
+        self.loading, self.error = False, None
+        self.home, self.recent, self.all_dirs = HOME, [], []
+        self.gen = 0  # bumps on each host switch, so a slow reply for the old host is dropped
 
     def compose(self) -> ComposeResult:
         with Vertical():
             yield Static(self.title_text, classes="title")
+            if len(self.host_names) > 1:
+                yield Static(id="hosts")
             yield Input(placeholder="type to fuzzy-search folders…", id="query")
             yield OptionList(id="results")
             yield DirTree(HOME, id="tree")
@@ -115,31 +129,105 @@ class DirPicker(ModalScreen[str | None]):
     def on_mount(self) -> None:
         self.query_one("#tree").display = False
         self.query_one("#query").focus()
+        self.switch_host(self.host)
+
+    # -------------------------------------------- hosts
+
+    def _draw_hosts(self) -> None:
+        if len(self.host_names) < 2:
+            return
+        line = Text("Host  ", style="dim")
+        for h in self.host_names:
+            here = h == self.host
+            line.append(f" {h} ", style=("reverse " if here and self.on_hosts else "") +
+                        ("bold underline" if here else "grey50"))
+            if mark := self.host_mark(h):
+                line.append(mark[0], style=mark[1])
+            line.append(" ")
+        self.query_one("#hosts", Static).update(line)
+
+    def _set_on_hosts(self, on: bool) -> None:
+        self.on_hosts = on
+        if on:
+            self.set_focus(None)
+        else:
+            self.query_one("#query").focus()
+        self._draw_hosts()
         self._set_status()
-        self.load_candidates()
 
-    @work(thread=True)
-    def load_candidates(self) -> None:
+    def switch_host(self, host: str) -> None:
+        self.host, self.gen, self.error = host, self.gen + 1, None
+        self.home, self.recent, self.all_dirs = self.cache.get(host) or (HOME if host == hosts.LOCAL else "", [], [])
+        self.loading = True
+        self._draw_hosts()
+        self.refilter()
+        self._set_status()
+        if host == hosts.LOCAL:
+            self.load_local(self.gen)
+        else:
+            self.load_remote(host, self.gen)
+
+    def on_key(self, event) -> None:
+        if not self.on_hosts:
+            return
+        key, i = event.key, self.host_names.index(self.host)
+        if key in ("left", "right"):
+            j = max(0, min(len(self.host_names) - 1, i + (1 if key == "right" else -1)))
+            if j != i:
+                self.switch_host(self.host_names[j])
+        elif key in ("down", "enter", "escape"):
+            self._set_on_hosts(False)
+        event.stop()
+        event.prevent_default()
+
+    # -------------------------------------------- folders
+
+    @work(thread=True, group="dirs")
+    def load_local(self, gen: int) -> None:
         recent = projects.recent_project_dirs()
-        self.app.call_from_thread(self._got_candidates, recent, None)
+        self.app.call_from_thread(self._got_candidates, gen, HOME, recent, None)
         walked = projects.walk_dirs(self.roots, self.depth)
-        self.app.call_from_thread(self._got_candidates, recent, walked)
+        self.app.call_from_thread(self._got_candidates, gen, HOME, recent, walked)
 
-    def _got_candidates(self, recent: list[str], walked: list[str] | None) -> None:
-        self.recent = recent
+    @work(group="dirs")
+    async def load_remote(self, host: str, gen: int) -> None:
+        for walk in (False, True):
+            reply = await hosts.rpc(host, {"op": "dirs", "walk": walk}, timeout=60 if walk else 20)
+            if gen != self.gen:
+                return
+            if not reply.get("ok"):
+                self.error, self.loading = hosts.rpc_error(reply), False
+                self._set_status()
+                return
+            self._got_candidates(gen, reply.get("home") or "", reply.get("recent") or [], reply.get("walked"))
+
+    def _got_candidates(self, gen: int, home: str, recent: list[str], walked: list[str] | None) -> None:
+        if gen != self.gen:
+            return
+        self.home, self.recent = home, recent
         if walked is not None:
             seen = set(recent)
             self.all_dirs = recent + [d for d in walked if d not in seen]
+            self.cache[self.host] = (home, recent, self.all_dirs)
         else:
-            self.all_dirs = list(recent)
+            self.all_dirs = list(dict.fromkeys(recent + self.all_dirs))
+        self.loading = walked is None
         self.refilter()
-        self._set_status(loading=walked is None)
+        self._set_status()
 
-    def _set_status(self, loading: bool = False) -> None:
+    def _set_status(self) -> None:
         tree = self.query_one("#tree").display
-        keys = ("enter choose · →/← expand/collapse · tab back to search · esc cancel" if tree
-                else "↑/↓ move · enter choose · tab browse tree · esc cancel")
-        self.query_one("#status", Static).update(keys + ("  (scanning folders…)" if loading else ""))
+        if self.on_hosts:
+            keys = "←/→ pick a host · ↓/enter back to folders · esc cancel"
+        elif tree:
+            keys = "enter choose · →/← expand/collapse · tab back to search · esc cancel"
+        else:
+            keys = ("↑/↓ move" + (" (↑ at the top: host)" if len(self.host_names) > 1 else "") +
+                    " · enter choose · tab browse tree · esc cancel")
+        where = "" if self.host == hosts.LOCAL else f" on {self.host}"
+        note = (f"\n{self.host}: {self.error}" if self.error else
+                f"  (scanning folders{where}…)" if self.loading else "")
+        self.query_one("#status", Static).update(Text(keys) + Text(note, style="red1" if self.error else ""))
 
     @on(Input.Changed, "#query")
     def refilter(self) -> None:
@@ -151,14 +239,15 @@ class DirPicker(ModalScreen[str | None]):
             recent = set(self.recent)
             scored = []
             for d in self.all_dirs:
-                s = projects.fuzzy_score(query, short(d))
+                s = projects.fuzzy_score(query, short(d, self.home))
                 if s is not None:
                     scored.append((s + (5 if d in recent else 0), d))
             scored.sort(reverse=True)
             matches = [d for _, d in scored[:100]]
+        recent = set(self.recent)
         results.clear_options()
         results.add_options(
-            [Option(Text.assemble(short(d), (" ●" if d in self.recent else "", "green")), id=d)
+            [Option(Text.assemble(short(d, self.home), (" ●" if d in recent else "", "green")), id=d)
              for d in matches]
         )
         if matches:
@@ -166,25 +255,37 @@ class DirPicker(ModalScreen[str | None]):
 
     def action_move(self, delta: int) -> None:
         results = self.query_one("#results", OptionList)
-        if results.display and results.option_count:
-            cur = results.highlighted or 0
+        if not results.display:
+            return
+        cur = results.highlighted or 0
+        if delta < 0 and cur == 0 and len(self.host_names) > 1:
+            self._set_on_hosts(True)
+        elif results.option_count:
             results.highlighted = max(0, min(results.option_count - 1, cur + delta))
 
     @on(Input.Submitted, "#query")
     def choose_result(self) -> None:
         results = self.query_one("#results", OptionList)
         if results.highlighted is not None and results.option_count:
-            self.dismiss(results.get_option_at_index(results.highlighted).id)
+            self.dismiss((self.host, results.get_option_at_index(results.highlighted).id))
 
     @on(OptionList.OptionSelected, "#results")
     def clicked_result(self, event: OptionList.OptionSelected) -> None:
-        self.dismiss(event.option.id)
+        self.dismiss((self.host, event.option.id))
+
+    def choose_tree(self, path: str) -> None:
+        self.dismiss((hosts.LOCAL, path))
 
     def action_toggle_mode(self) -> None:
+        if self.host != hosts.LOCAL:
+            self.notify("Browsing a tree works on this machine only; type to search instead.", timeout=3)
+            return
         tree = self.query_one("#tree")
         tree.display = not tree.display
         self.query_one("#query").display = not tree.display
         self.query_one("#results").display = not tree.display
+        if len(self.host_names) > 1:
+            self.query_one("#hosts").display = not tree.display
         (tree if tree.display else self.query_one("#query")).focus()
         self._set_status()
 
@@ -205,25 +306,41 @@ class SessionPicker(ModalScreen[projects.PastSession | str | None]):
     """
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
 
-    def __init__(self, directory: str) -> None:
+    def __init__(self, directory: str, host: str = hosts.LOCAL) -> None:
         super().__init__()
-        self.directory = directory
+        self.directory, self.host = directory, host
         self.sessions: dict[str, projects.PastSession] = {}
 
     def compose(self) -> ComposeResult:
+        where = f"in {short(self.directory)}" if self.host == hosts.LOCAL else f"on {self.host} in {self.directory}"
         with Vertical():
-            yield Static(f"Resume a session in {short(self.directory)}", classes="title")
+            yield Static(f"Resume a session {where}", classes="title")
             yield OptionList(Option("loading…", disabled=True), id="sessions")
             yield Static("↑/↓ move · enter resume · esc cancel", classes="help")
 
     def on_mount(self) -> None:
         self.query_one("#sessions").focus()
-        self.load()
+        if self.host == hosts.LOCAL:
+            self.load()
+        else:
+            self.load_remote()
 
     @work(thread=True)
     def load(self) -> None:
         found = projects.sessions_in(self.directory)
         self.app.call_from_thread(self._show, found)
+
+    @work
+    async def load_remote(self) -> None:
+        reply = await hosts.rpc(self.host, {"op": "past", "cwd": self.directory})
+        if not reply.get("ok"):
+            ol = self.query_one("#sessions", OptionList)
+            ol.clear_options()
+            ol.add_option(Option(Text(f"{self.host}: {hosts.rpc_error(reply)}", style="red1"), disabled=True))
+            ol.add_option(Option(Text("(open Claude's own /resume picker)", style="dim"), id=OWN_PICKER))
+            ol.highlighted = 1
+            return
+        self._show([projects.PastSession(**s) for s in reply.get("sessions") or []])
 
     def _show(self, found: list[projects.PastSession]) -> None:
         self.sessions = {s.session_id: s for s in found}

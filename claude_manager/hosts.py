@@ -174,6 +174,14 @@ async def rpc(host: str, request: dict, timeout: float = 30) -> dict:
         return {"ok": False, "error": explain(host, rc, err)}
 
 
+def rpc_error(reply: dict) -> str:
+    """Why an rpc failed, saying so plainly when the host's cm predates the op."""
+    error = reply.get("error") or "failed"
+    if error == "bad session name" or error.startswith("unknown op"):
+        return "cm there is too old: sync it (Hosts → manage)"
+    return error
+
+
 async def sync(host: str) -> tuple[bool, str]:
     """git pull + reinstall cm on host (see version.SYNC_SCRIPT). Returns (ok, message)."""
     from .version import SYNC_SCRIPT

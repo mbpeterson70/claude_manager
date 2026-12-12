@@ -137,6 +137,17 @@ def rpc(request: dict) -> dict:
 
         stems = [s for s in request.get("terms") or [] if isinstance(s, str)]
         return {"ok": True, "candidates": search.candidates(stems, int(request.get("limit") or 8))}
+    if op == "dirs":  # for the folder picker (n / r) on another host: recent, then all
+        from . import config
+
+        cfg = config.load()
+        walked = (projects.walk_dirs(list(cfg["search_roots"]), int(cfg["search_depth"]))
+                  if request.get("walk") else None)
+        return {"ok": True, "home": os.path.expanduser("~"), "recent": projects.recent_project_dirs(),
+                "walked": walked}
+    if op == "past":  # for r on another host: past Claude sessions in one folder
+        return {"ok": True, "sessions": [dataclasses.asdict(s) for s in
+                                         projects.sessions_in(request.get("cwd") or "")]}
     if op != "launch" and not session.startswith(state.SESSION_PREFIX):
         return {"ok": False, "error": "bad session name"}
     if op == "unseen":
