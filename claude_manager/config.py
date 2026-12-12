@@ -15,6 +15,8 @@ DEFAULTS = {
     "eta_first_after_seconds": 60,  # skip short requests: first ask once working this long
     "eta_idle_minutes": 30,  # stop auto-asking once a session's transcript hasn't changed this long
     "recent_limit": 15,  # how many not-running sessions the Recent section lists
+    "search_model": "sonnet",  # model that picks the best matches in Search sessions by description
+    "search_candidates": 15,  # how many keyword hits (across hosts) it gets to look at
 }
 
 

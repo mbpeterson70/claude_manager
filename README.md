@@ -59,7 +59,7 @@ does the same from any tmux session. Quitting the manager (q) closes that sessio
 | ← / → on Sort  | sort every section by name or last used (prompt or attach)    |
 | u              | mark a finished session unseen (back to yellow) to revisit later |
 | t              | ask the highlighted session for a time estimate now           |
-| m (or ↑ to ☰ Menu) | menu: settings (e.g. time estimates on/off), Reorder groups and Close all sessions |
+| m (or ↑ to ☰ Menu) | menu: settings (e.g. time estimates on/off), Search sessions by description, Reorder groups and Close all sessions |
 | n              | new session: pick a folder (fuzzy search, tab = tree), name it |
 | r              | resume: pick a folder, then one of its past Claude sessions   |
 | f              | fork the highlighted session into a new named session         |
@@ -81,6 +81,8 @@ eta_interval_minutes = 5      # re-ask working sessions for a time estimate this
 eta_first_after_seconds = 60  # first ask once a request has been running this long
 eta_idle_minutes = 30         # stop asking once the session's transcript has been idle this long
 recent_limit = 15             # how many not-running sessions the Recent section lists
+search_model = "sonnet"       # model that picks the best matches in Search sessions by description
+search_candidates = 15        # how many keyword hits (across hosts) it gets to look at
 ```
 
 ## How it works
@@ -158,6 +160,25 @@ aren't running, from every project under `~/.claude/projects`. Enter on one resu
 and attach times are recorded in `~/.claude/manager/history.json`, which outlives the per-session
 state files; sessions from before that existed fall back to their transcript's timestamps (and
 have no attach time).
+
+### Search sessions by description
+
+Menu → **Search sessions by description…**: describe a past session in a few words, untick any
+hosts you don't want searched (↓ to the Hosts line; all are ticked), and press enter. It's built
+to be cheap:
+
+1. One small Haiku call turns the description into short search stems (fragments, abbreviations,
+   spellings with `_` / `-`).
+2. Each host (`cm rpc` op `search` on remotes; no Claude involved) skips every transcript that
+   doesn't contain a stem at all, then scores the rest on **your own messages** only (plus the
+   title and folder) and sends back its best few with short excerpts around the matches.
+3. One `search_model` call, with no tools, MCP servers, settings or default system prompt, reads
+   just those excerpts (the `search_candidates` best across hosts) and picks up to five, each with a
+   one-line reason.
+
+So a search costs a few thousand tokens however long the sessions were. Enter on a match switches
+to it if it's running, or resumes it in a new tmux session on its host. Remote hosts need an
+up-to-date cm (sync them from Hosts → manage).
 
 ### Closing everything (e.g. before a reboot)
 

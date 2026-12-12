@@ -838,10 +838,12 @@ class MainScreen(Screen):
     @work(exclusive=True, group="recent-launch")
     async def action_resume_recent(self, fork: bool = False) -> None:
         item = self.current_item()
-        if not isinstance(item, RecentRow):
-            return
-        r = item.recent
-        if item.local and (not r.cwd or not os.path.isdir(r.cwd)):
+        if isinstance(item, RecentRow):
+            await self.resume(item.host, item.recent, fork)
+
+    async def resume(self, host: str, r: projects.RecentSession, fork: bool = False) -> None:
+        """Ask for a tmux name, then resume (or fork) a past session in it on its host."""
+        if host == hosts.LOCAL and (not r.cwd or not os.path.isdir(r.cwd)):
             self.notify(f"Its folder {r.cwd or '(unknown)'} no longer exists.", severity="error")
             return
         if not r.cwd:
@@ -853,16 +855,30 @@ class MainScreen(Screen):
         verb = "Fork" if fork else "Resume"
         name = await self.app.push_screen_wait(pickers.NamePrompt(
             f"{verb} {r.title[:40]}: name the tmux session",
-            default=f"{base}-fork" if fork else base, detail=self._in(item.host, r.cwd),
-            exists=self._exists_on(item.host),
+            default=f"{base}-fork" if fork else base, detail=self._in(host, r.cwd),
+            exists=self._exists_on(host),
         ))
         if not name:
             return
         cmd = ["claude", "--resume", r.session_id]
         if fork:
             cmd += ["--fork-session", "--name", name]
-        await self.launch(item.host, name, r.cwd, cmd)
+        await self.launch(host, name, r.cwd, cmd)
         self.load_recent()
+
+    @work(exclusive=True, group="recent-launch")
+    async def open_found(self, found: tuple[str, dict] | None) -> None:
+        """A pick from Search sessions by description: switch to it if it's running, else resume it."""
+        if not found:
+            return
+        host, c = found
+        if c.get("running_as"):
+            self.want_select = row_key(host, c["running_as"])
+            self.go_to(host, c["running_as"])
+            return
+        fields = {f.name for f in dataclasses.fields(projects.RecentSession)}
+        r = projects.RecentSession(**{"last_reply": "", **{k: v for k, v in c.items() if k in fields}})
+        await self.resume(host, r)
 
     def _in(self, host: str, directory: str) -> str:
         return f"in {pickers.short(directory)}" if host == hosts.LOCAL else f"on {host} in {directory}"
@@ -1137,6 +1153,8 @@ class MainScreen(Screen):
         def done(choice: str | None) -> None:
             if choice == MenuScreen.CLOSE_ALL:
                 self.close_all()
+            elif choice == MenuScreen.SEARCH:
+                self.app.push_screen(SearchScreen(self), self.open_found)
             elif choice == MenuScreen.REORDER:
                 self.app.push_screen(GroupOrderScreen(self),
                                      lambda _: self.call_later(self.refresh_sessions, True))
@@ -1640,9 +1658,12 @@ class MenuScreen(ModalScreen[str | None]):
         Binding("escape,m,q,left,h", "close", priority=True),
     ]
 
+    SEARCH = "@search"
     REORDER = "@reorder_groups"
     CLOSE_ALL = "@close_all"
     ACTIONS = {
+        SEARCH: ("Search sessions by description…", "Describe a past session; cm greps every host's "
+                 "transcripts, then Claude picks the best matches (a few thousand tokens)"),
         REORDER: ("Reorder groups…", "Change the order of Pinned, your groups and Other sessions, "
                   "or delete a group"),
         CLOSE_ALL: ("Close all sessions…", "Close every Claude session on this machine and quit cm "
@@ -1695,6 +1716,178 @@ class MenuScreen(ModalScreen[str | None]):
         self._draw()
 
     def action_close(self) -> None:
+        self.dismiss(None)
+
+
+class SearchScreen(ModalScreen[tuple[str, dict] | None]):
+    """Menu → Search sessions by description: type a description, pick hosts, then choose a match
+    (returned as (host, candidate) to switch to or resume). See search.py for how it stays cheap."""
+
+    DEFAULT_CSS = pickers.DIALOG_CSS.format(name="SearchScreen") + """
+    SearchScreen #hosts, SearchScreen #status { padding-top: 1; }
+    SearchScreen #results { height: auto; max-height: 24; }
+    """
+    BINDINGS = [Binding("escape", "cancel", priority=True)]
+    PER_HOST = 8
+
+    def __init__(self, main: MainScreen) -> None:
+        super().__init__()
+        self.main = main
+        self.hosts = main.host_names()
+        self.ticked = set(self.hosts)  # every configured host, shown in the Hosts row or not
+        self.zone = "input"  # input | hosts | results
+        self.host_cursor = 0
+        self.results: list[dict] = []
+        self.index = 0
+
+    def compose(self) -> ComposeResult:
+        from textual.containers import Vertical
+        from textual.widgets import Input
+
+        with Vertical():
+            yield Static("Search sessions by description", classes="title")
+            yield Input(placeholder="what was the session about?", id="q")
+            yield Static(id="hosts")
+            yield Static(id="status")
+            yield Static(id="results")
+            yield Static(id="help", classes="help")
+
+    def on_mount(self) -> None:
+        self.query_one("#q").focus()
+        self._draw()
+
+    def _status(self, text: str, style: str = "dim") -> None:
+        self.query_one("#status", Static).update(Text(text, style=style))
+
+    def _draw(self) -> None:
+        hosts_line = Text("Hosts  ", style="dim")
+        for i, h in enumerate(self.hosts):
+            here = self.zone == "hosts" and i == self.host_cursor
+            on = h in self.ticked
+            hosts_line.append(("[x] " if on else "[ ] ") + h, style=("reverse " if here else "") +
+                              ("bold" if on else "grey50"))
+            hosts_line.append("  ")
+        self.query_one("#hosts", Static).update(hosts_line)
+        text = Text()
+        for i, c in enumerate(self.results):
+            sel = self.zone == "results" and i == self.index
+            used = max(c.get("last_prompt_at") or 0, c.get("last_attached_at") or 0)
+            text.append("▶ " if sel else "  ", style="bold")
+            text.append(f"{(c.get('title') or '?')[:34]:<36}", style=("reverse " if sel else "") + "bold")
+            text.append(f"{c['host'][:12]:<14}", style="dim")
+            text.append(f"{pickers.short(c.get('cwd') or '?')[-30:]:<32}", style="dim")
+            text.append("running" if c.get("running_as") else f"used {ago(used)} ago" if used else "",
+                        style="green3" if c.get("running_as") else "dim")
+            if c.get("why"):
+                text.append(f"\n    {c['why']}", style="grey70")
+            text.append("\n")
+        self.query_one("#results", Static).update(text)
+        self.query_one("#help", Static).update({
+            "input": "enter search · ↓ hosts · esc close",
+            "hosts": "←/→ pick · space/enter tick · ↑ description · ↓ results · esc close",
+            "results": "↑/↓ move · enter switch to it (running) or resume it · esc close",
+        }[self.zone])
+
+    def _set_zone(self, zone: str) -> None:
+        from textual.widgets import Input
+
+        self.zone = zone
+        q = self.query_one("#q", Input)
+        if zone == "input":
+            q.focus()
+        else:
+            self.set_focus(None)
+        self._draw()
+
+    def on_input_submitted(self) -> None:
+        self.run_search()
+
+    def on_key(self, event) -> None:
+        key, handled = event.key, True
+        if self.zone == "input":
+            if key == "down":
+                self._set_zone("hosts")
+            else:
+                handled = False
+        elif self.zone == "hosts":
+            if key in ("left", "right"):
+                self.host_cursor = max(0, min(len(self.hosts) - 1, self.host_cursor + (1 if key == "right" else -1)))
+                self._draw()
+            elif key in ("space", "enter"):
+                self.ticked ^= {self.hosts[self.host_cursor]}
+                self._draw()
+            elif key == "up":
+                self._set_zone("input")
+            elif key == "down" and self.results:
+                self._set_zone("results")
+        elif self.zone == "results":
+            if key == "up" and self.index == 0:
+                self._set_zone("hosts")
+            elif key in ("up", "down"):
+                self.index = max(0, min(len(self.results) - 1, self.index + (1 if key == "down" else -1)))
+                self._draw()
+            elif key == "enter":
+                c = self.results[self.index]
+                self.dismiss((c["host"], c))
+        else:
+            handled = False
+        if handled:
+            event.stop()
+            event.prevent_default()
+
+    @work(exclusive=True, group="search")
+    async def run_search(self) -> None:
+        import asyncio
+
+        from textual.widgets import Input
+
+        from . import search
+
+        description = self.query_one("#q", Input).value.strip()
+        targets = [h for h in self.hosts if h in self.ticked]
+        if not description or not targets:
+            self._status("Type a description and tick at least one host.", "yellow1")
+            return
+        self.results = []
+        self._draw()
+        self._status("Picking search keywords…")
+        stems, _ = await search.keywords(description, self.hosts)
+        self._status(f"Searching {', '.join(targets)} for: {' · '.join(stems)}")
+
+        async def one(host: str) -> tuple[str, list[dict], str | None]:
+            if host == hosts.LOCAL:
+                return host, await asyncio.to_thread(search.candidates, stems, self.PER_HOST), None
+            reply = await hosts.rpc(host, {"op": "search", "terms": stems, "limit": self.PER_HOST}, timeout=90)
+            if reply.get("ok"):
+                return host, reply.get("candidates") or [], None
+            error = reply.get("error") or "failed"
+            if error in ("bad session name",) or error.startswith("unknown op"):
+                error = "cm there is too old: sync it (Hosts → manage)"
+            return host, [], error
+
+        found, problems = [], []
+        for host, cands, error in await asyncio.gather(*(one(h) for h in targets)):
+            found += [{**c, "host": host} for c in cands]
+            if error:
+                problems.append(f"{host}: {error}")
+        found.sort(key=lambda c: c.get("score") or 0, reverse=True)
+        found = found[: int(self.main.cfg["search_candidates"])]
+        if not found:
+            self._status("Nothing matched those keywords." + (" " + "; ".join(problems) if problems else ""),
+                         "yellow1")
+            return
+        self._status(f"Asking Claude to check the {len(found)} closest sessions…")
+        picks, error = await search.rank(description, found, str(self.main.cfg["search_model"]))
+        self.results, self.index = picks, 0
+        notes = [f"{len(picks)} likely match{'es' if len(picks) != 1 else ''} out of {len(found)} "
+                 f"keyword hits" if picks else f"None of the {len(found)} keyword hits look like it."]
+        if error:
+            notes.append(f"Claude couldn't rank them ({error}); showing keyword order")
+        notes += problems
+        self._status(" · ".join(notes), "yellow1" if error or problems or not picks else "dim")
+        self._set_zone("results" if picks else "input")
+
+    def action_cancel(self) -> None:
         self.dismiss(None)
 
 

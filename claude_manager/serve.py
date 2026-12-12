@@ -132,6 +132,11 @@ def rpc(request: dict) -> dict:
     """One action on a session on this machine. Mirrors what the TUI does locally."""
     op = request.get("op")
     session = request.get("session") or ""
+    if op == "search":
+        from . import search
+
+        stems = [s for s in request.get("terms") or [] if isinstance(s, str)]
+        return {"ok": True, "candidates": search.candidates(stems, int(request.get("limit") or 8))}
     if op != "launch" and not session.startswith(state.SESSION_PREFIX):
         return {"ok": False, "error": "bad session name"}
     if op == "unseen":
