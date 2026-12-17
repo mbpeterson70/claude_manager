@@ -434,6 +434,7 @@ class MainScreen(Screen):
         Binding("t", "ask_eta", "Time estimate"),
         Binding("o", "only_host", "Only this host"),
         Binding("m", "open_menu", "Menu"),
+        Binding("s,slash", "jump", "Find by name"),
         Binding("n", "new_session", "New"),
         Binding("r", "resume_session", "Resume"),
         Binding("f", "fork_session", "Fork"),
@@ -467,7 +468,7 @@ class MainScreen(Screen):
         yield scroll
         yield DetailPanel(int(self.cfg["preview_lines"]))
         yield Static(
-            "↑/↓ move · enter attach · → actions · p pin · g group · d close · u unseen · t eta · n new · r resume · f fork · m menu · q quit", id="help"
+            "↑/↓ move · enter attach · → actions · p pin · g group · d close · u unseen · t eta · s find · n new · r resume · f fork · m menu · q quit", id="help"
         )
 
     async def on_mount(self) -> None:
@@ -1163,6 +1164,31 @@ class MainScreen(Screen):
                 self.call_later(self.refresh_sessions)
 
         self.app.push_screen(MenuScreen(self.app.prefs), done)
+
+    # -------------------------------------------------- s: find by name
+
+    def jump_targets(self) -> list[tuple[str, str, str, str]]:
+        """(list key, name, host, where it's listed) for every running and Recent session shown."""
+        p, pinned, members = self.app.prefs, self.pinned_keys(), self.group_members()
+        out = [(row.key, row.session_name.removeprefix(state.SESSION_PREFIX), row.host,
+                groups.of(p, members.get(row.key), row.key in pinned)) for row in self.rows]
+        out += [(f"@r:{h}:{r.session_id}", r.title, h, "Recent") for h, r in self.recent_shown()]
+        return out
+
+    def action_jump(self) -> None:
+        self.app.push_screen(JumpScreen(self.jump_targets(), self.multi_host()),
+                             lambda key: key and self.call_later(self.jump_to, key))
+
+    async def jump_to(self, key: str) -> None:
+        """Select a session's line, unfolding its group (or Recent) first if needed."""
+        p = self.app.prefs
+        if key.startswith("@r:"):
+            p["recent_expanded"] = True
+        else:
+            members = self.group_members()
+            groups.set_collapsed(p, groups.of(p, members.get(key), key in self.pinned_keys()), False)
+        prefs.save(p)
+        await self.rebuild_list(select=key)
 
     # -------------------------------------------------- time estimates
 
@@ -1891,6 +1917,84 @@ class SearchScreen(ModalScreen[tuple[str, dict] | None]):
         notes += problems
         self._status(" · ".join(notes), "yellow1" if error or problems or not picks else "dim")
         self._set_zone("results" if picks else "input")
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class JumpScreen(ModalScreen[str | None]):
+    """s: fuzzy-find a session by name; enter selects its line in the list (doesn't attach)."""
+
+    DEFAULT_CSS = pickers.DIALOG_CSS.format(name="JumpScreen") + """
+    JumpScreen OptionList { height: auto; max-height: 20; border: none; }
+    """
+    BINDINGS = [
+        Binding("escape", "cancel", priority=True),
+        Binding("down", "move(1)", show=False, priority=True),
+        Binding("up", "move(-1)", show=False, priority=True),
+    ]
+
+    def __init__(self, targets: list[tuple[str, str, str, str]], show_host: bool) -> None:
+        super().__init__()
+        self.targets, self.show_host = targets, show_host
+
+    def compose(self) -> ComposeResult:
+        from textual.containers import Vertical
+        from textual.widgets import Input, OptionList
+
+        with Vertical():
+            yield Static("Find a session by name", classes="title")
+            yield Input(placeholder="type part of a name…", id="q")
+            yield OptionList(id="matches")
+            yield Static("↑/↓ move · enter go to its line · esc cancel", classes="help")
+
+    def on_mount(self) -> None:
+        self.query_one("#q").focus()
+        self.refilter()
+
+    def on_input_changed(self) -> None:
+        self.refilter()
+
+    def refilter(self) -> None:
+        from textual.widgets import Input, OptionList
+        from textual.widgets.option_list import Option
+
+        query = self.query_one("#q", Input).value.strip()
+        if query:
+            scored = [(score, i) for i, t in enumerate(self.targets)
+                      if (score := projects.fuzzy_score(query, t[1])) is not None]
+            order = [i for _, i in sorted(scored, key=lambda s: (-s[0], s[1]))]
+        else:
+            order = list(range(len(self.targets)))
+        ol = self.query_one("#matches", OptionList)
+        ol.clear_options()
+        for i in order:
+            key, name, host, where = self.targets[i]
+            label = Text(no_wrap=True, overflow="ellipsis")
+            label.append(f"{name[:44]:<46}", style="italic" if where == "Recent" else "bold")
+            if self.show_host:
+                label.append(f"{host[:14]:<16}", style="dim")
+            label.append(where, style="dim")
+            ol.add_option(Option(label, id=key))
+        if order:
+            ol.highlighted = 0
+
+    def action_move(self, delta: int) -> None:
+        from textual.widgets import OptionList
+
+        ol = self.query_one("#matches", OptionList)
+        if ol.option_count:
+            ol.highlighted = max(0, min(ol.option_count - 1, (ol.highlighted or 0) + delta))
+
+    def on_input_submitted(self) -> None:
+        from textual.widgets import OptionList
+
+        ol = self.query_one("#matches", OptionList)
+        if ol.highlighted is not None and ol.option_count:
+            self.dismiss(ol.get_option_at_index(ol.highlighted).id)
+
+    def on_option_list_option_selected(self, event) -> None:
+        self.dismiss(event.option.id)
 
     def action_cancel(self) -> None:
         self.dismiss(None)

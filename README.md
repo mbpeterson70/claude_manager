@@ -60,6 +60,7 @@ does the same from any tmux session. Quitting the manager (q) closes that sessio
 | u              | mark a finished session unseen (back to yellow) to revisit later |
 | t              | ask the highlighted session for a time estimate now           |
 | m (or ↑ to ☰ Menu) | menu: settings (e.g. time estimates on/off), Search sessions by description, Reorder groups and Close all sessions |
+| s (or /)       | find a session by name (fuzzy, running and Recent); enter selects its line, unfolding its group |
 | n              | new session: pick a folder (fuzzy search, tab = tree), name it; ↑ from the top folder picks another host |
 | r              | resume: pick a folder, then one of its past Claude sessions (on any host, as for n) |
 | f              | fork the highlighted session into a new named session         |
