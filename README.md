@@ -49,6 +49,7 @@ does the same from any tmux session. Quitting the manager (q) closes that sessio
 | Key            | Action                                                        |
 |----------------|---------------------------------------------------------------|
 | ↑ / ↓ (j / k)  | move                                                          |
+| shift+↑/↓ (or K/J) | jump to the previous / next shown session that is blue, red or yellow (skips green and grey) |
 | enter          | switch to the session                                         |
 | → / l          | action menu for the highlighted session (all the keys below, plus Rename…: its pin and group move with it, and if Claude is idle at an empty prompt cm types `/rename <name>` into it so Claude's own session name matches) |
 | ← / → on Hosts | pick a host; enter shows/hides its sessions, o shows only it |

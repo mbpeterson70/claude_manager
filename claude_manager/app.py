@@ -424,6 +424,8 @@ class MainScreen(Screen):
     BINDINGS = [
         Binding("up,k", "move(-1)", "Up", priority=True),
         Binding("down,j", "move(1)", "Down", priority=True),
+        Binding("shift+up,K", "move_attention(-1)", "Previous needing attention", priority=True),
+        Binding("shift+down,J", "move_attention(1)", "Next needing attention", priority=True),
         Binding("enter", "enter_session", "Attach", priority=True),
         Binding("right,l", "right", "Actions", priority=True),
         Binding("left,h", "left", "Left", priority=True),
@@ -468,7 +470,7 @@ class MainScreen(Screen):
         yield scroll
         yield DetailPanel(int(self.cfg["preview_lines"]))
         yield Static(
-            "↑/↓ move · enter attach · → actions · p pin · g group · d close · u unseen · t eta · s find · n new · r resume · f fork · m menu · q quit", id="help"
+            "↑/↓ move (shift: next not green) · enter attach · → actions · p pin · g group · d close · u unseen · t eta · s find · n new · r resume · f fork · m menu · q quit", id="help"
         )
 
     async def on_mount(self) -> None:
@@ -787,6 +789,21 @@ class MainScreen(Screen):
     def action_move(self, delta: int) -> None:
         self.index = max(-1, min(len(self.items) - 1, self.index + delta))
         self._apply_selection()
+
+    ATTENTION = {"working", "background", "waiting", "unchecked"}  # blue, red, yellow
+
+    def action_move_attention(self, delta: int) -> None:
+        """Jump to the next (delta 1) or previous (-1) shown session that's blue, red or yellow."""
+        i = self.index + delta
+        while 0 <= i < len(self.items):
+            item = self.items[i]
+            if isinstance(item, SessionRow) and state.display_status(item.info) in self.ATTENTION:
+                self.index = i
+                self._apply_selection()
+                return
+            i += delta
+        self.notify(f"No working, waiting or unseen session {'below' if delta > 0 else 'above'}",
+                    timeout=2)
 
     def action_enter_session(self) -> None:
         item = self.current_item()
