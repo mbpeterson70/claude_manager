@@ -120,6 +120,15 @@ estimates, fork and Recent → resume all work on remote sessions; actions run t
 reach the Host row and ←/→ to pick another host, whose folders and past sessions are then
 listed (tab's tree browsing is for this machine only).
 
+**Fork to another host** (→ on a session, with more than one host) copies the session's
+conversation to another host and forks it there, so Claude keeps the whole conversation. It needs
+the same folder path to exist on that host, and cm synced on both. Before forking it shows the git
+branch, commit and changed-file count of the folder on each host. The new session keeps the
+parent's pin and group, and starts with a note telling Claude that it moved and that files,
+git state and running processes may differ there. Undo checkpoints, running processes and local
+data stay behind. If that host has never opened the folder, Claude asks whether to trust it the
+first time you attach.
+
 **Keeping hosts up to date.** Each machine records where its cm checkout lives in
 `~/.config/claude-manager/install.json` (written by `cm`, `cm serve` and `cm install`). Manage
 shows each host's cm commit next to this machine's, and **⟳ Sync cm versions** runs, on every

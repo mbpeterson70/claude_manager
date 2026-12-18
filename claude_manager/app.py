@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
+import json
 import os
 import re
 import shutil
@@ -971,9 +973,10 @@ class MainScreen(Screen):
             remote.groups.pop(session, None)
         return True
 
-    async def _place_like(self, host: str, like: str, session: str) -> None:
-        """Pin session and put it in like's group if like (on the same host) is pinned / grouped."""
-        key = row_key(host, like)
+    async def _place_like(self, host: str, like: str, session: str, like_host: str | None = None) -> None:
+        """Pin session and put it in like's group if like (on like_host, default the same host) is
+        pinned / grouped."""
+        key = row_key(like_host or host, like)
         pinned, group = key in self.pinned_keys(), self.group_members().get(key)
         if group:
             await self._set_group(host, session, group)
@@ -1174,6 +1177,7 @@ class MainScreen(Screen):
             ("t", "ask_eta", "Ask for a time estimate",
              self._eta_enabled() and status in ("working", "background", "waiting")),
             ("f", "fork_session", "Fork into a new session", True),
+            ("", "fork_to_host", "Fork to another host…", self.multi_host()),
             ("d", "close_session", "Close session", True),
         ]
         top = row.region.y + 1 if row.region.height else 2
@@ -1394,17 +1398,105 @@ class MainScreen(Screen):
                               ["claude", "--resume", target, "--fork-session", "--name", name],
                               like=row.session_name)
 
+    # -------------------------------------------------- fork to another host
+
+    FORK_NOTE = ("(Note from claude-manager, not from the user: this conversation was forked from "
+                 "{src} to {dest}, in the same folder {cwd}. Files, git state, running processes and "
+                 "background jobs may differ on this machine, so check them (e.g. git status) before "
+                 "relying on earlier edits or processes. Just acknowledge briefly and wait.)")
+
+    def _machine(self, host: str) -> str:
+        return os.uname().nodename.split(".")[0] if host == hosts.LOCAL else host
+
+    async def _probe(self, host: str, cwd: str, session_id: str) -> dict:
+        if host == hosts.LOCAL:
+            return await asyncio.to_thread(serve.probe, cwd, session_id)
+        reply = await hosts.rpc(host, {"op": "probe", "cwd": cwd, "session_id": session_id})
+        return reply if reply.get("ok") else {"ok": False, "error": hosts.rpc_error(reply)}
+
+    async def _copy_conversation(self, src: str, dest: str, session_id: str, cwd: str) -> str | None:
+        """Copy a conversation's files from src to dest (as a conversation of cwd there). Returns
+        why it couldn't, or None."""
+        if src == hosts.LOCAL:
+            data, why = await asyncio.to_thread(serve.export_session, session_id), "not found here"
+        else:
+            data, why = await hosts.cm_bytes(src, ["export", session_id])
+        if data is None:
+            return f"couldn't read it on {src}: {why}"
+        if dest == hosts.LOCAL:
+            return await asyncio.to_thread(serve.import_session, cwd, data)
+        out, why = await hosts.cm_bytes(dest, ["import", cwd], data)
+        try:
+            reply = json.loads((out or b"").decode().strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            return f"couldn't write it on {dest}: {why or 'no reply'}"
+        return None if reply.get("ok") else reply.get("error") or "failed"
+
+    @work(exclusive=True, group="fork-host")
+    async def action_fork_to_host(self) -> None:
+        """Copy the highlighted session's conversation to another host with the same folder, and
+        fork it there (with a note that it moved)."""
+        row = self.current_row()
+        if not row:
+            return
+        info = state.load(row.session_name) if row.local else row.info
+        short, sid, cwd = self._short(row), info.get("session_id"), info.get("cwd")
+        if not sid or not cwd:
+            self.notify(f"Can't tell which conversation or folder {short} has.", severity="error")
+            return
+        others = [h for h in self.host_names() if h != row.host]
+        if not others:
+            self.notify("Add another host first (Hosts → manage).", severity="warning")
+            return
+        top = row.region.y + 1 if row.region.height else 2
+        dest = await self.app.push_screen_wait(
+            ActionMenu(f"Fork {short} to", [("", h, h, True) for h in others], top))
+        if not dest:
+            return
+        self.notify(f"Checking {cwd} on {row.host} and {dest}…", timeout=3)
+        src_info, dest_info = await asyncio.gather(self._probe(row.host, cwd, sid), self._probe(dest, cwd, sid))
+        for host, got in ((row.host, src_info), (dest, dest_info)):
+            if not got.get("ok"):
+                self.notify(f"{host}: {got.get('error')}", severity="error", timeout=6)
+                return
+        if not dest_info.get("folder"):
+            self.notify(f"{cwd} doesn't exist on {dest}; forking to another host needs the same folder.",
+                        severity="error", timeout=6)
+            return
+        if not src_info.get("transcript"):
+            self.notify(f"Can't find {short}'s conversation file on {row.host}.", severity="error")
+            return
+        same = src_info.get("git") == dest_info.get("git")
+        ok = await self.app.push_screen_wait(ConfirmScreen(
+            f"Fork {short} to {dest}?",
+            f"{cwd}\n{row.host}: {src_info.get('git')}\n{dest}: {dest_info.get('git')}\n" +
+            ("" if same else "The code looks different there; Claude will be told to check.\n") +
+            f"Running processes, local data and undo checkpoints stay on {row.host}."))
+        if not ok:
+            return
+        name = await self.app.push_screen_wait(pickers.NamePrompt(
+            f"Fork {short} to {dest}: name the new session", default=f"{short}-{dest}",
+            detail=self._in(dest, cwd), exists=self._exists_on(dest)))
+        if not name:
+            return
+        if error := await self._copy_conversation(row.host, dest, sid, cwd):
+            self.notify(f"Couldn't copy the conversation to {dest}: {error}", severity="error", timeout=6)
+            return
+        note = self.FORK_NOTE.format(src=self._machine(row.host), dest=self._machine(dest), cwd=cwd)
+        await self.launch(dest, name, cwd, ["claude", "--resume", sid, "--fork-session", "--name", name,
+                                            "--", note], like=row.session_name, like_host=row.host)
+
     async def launch(self, host: str, name: str, directory: str, command: list[str],
-                     like: str | None = None) -> None:
-        """Start claude-<name> on host. like: a session (a fork's parent) whose pin and group the
-        new one gets."""
+                     like: str | None = None, like_host: str | None = None) -> None:
+        """Start claude-<name> on host. like: a session (a fork's parent, on like_host if that's
+        another host) whose pin and group the new one gets."""
         session = state.SESSION_PREFIX + name
         if host == hosts.LOCAL:
             if not tmux.new_session(session, directory, command):
                 self.notify(f"Couldn't create tmux session {session}", severity="error")
                 return
             if like:
-                await self._place_like(host, like, session)
+                await self._place_like(host, like, session, like_host)
             await self.refresh_sessions()
             await self.rebuild_list(select=row_key(host, session))
         else:
@@ -1415,7 +1507,7 @@ class MainScreen(Screen):
                             severity="error")
                 return
             if like:
-                await self._place_like(host, like, session)
+                await self._place_like(host, like, session, like_host)
             self.want_select = row_key(host, session)
         self.go_to(host, session)
 
@@ -1550,8 +1642,6 @@ class ManageHosts(ModalScreen[list[str] | None]):
 
     @work(exclusive=True, group="sync")
     async def sync_all(self) -> None:
-        import asyncio
-
         targets = list(self.chosen)
         if not targets:
             self.notify("Tick at least one host to sync.", timeout=3)
@@ -1910,8 +2000,6 @@ class SearchScreen(ModalScreen[tuple[str, dict] | None]):
 
     @work(exclusive=True, group="search")
     async def run_search(self) -> None:
-        import asyncio
-
         from textual.widgets import Input
 
         from . import search
@@ -2283,7 +2371,7 @@ def main() -> None:
         if cmd in ("install", "uninstall"):
             getattr(install, cmd)()
             return
-        if cmd in ("serve", "rpc"):  # used by other machines' managers over ssh
+        if cmd in ("serve", "rpc", "export", "import"):  # used by other machines' managers over ssh
             serve.main(sys.argv[1:])
             return
         sys.exit("usage: cm [install|uninstall]")

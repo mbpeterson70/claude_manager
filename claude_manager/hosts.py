@@ -127,6 +127,25 @@ async def _exec(*argv: str, timeout: float) -> tuple[int, str, str]:
     return proc.returncode or 0, out.decode(errors="replace"), err.decode(errors="replace")
 
 
+async def cm_bytes(host: str, args: list[str], data: bytes | None = None,
+                   timeout: float = 120) -> tuple[bytes | None, str]:
+    """Run `cm <args>` on host with data on stdin. Returns (its stdout, or None on failure; why)."""
+    proc = await asyncio.create_subprocess_exec(
+        "ssh", "-T", *_ssh_opts(), host, *remote_cm(*args),
+        stdin=asyncio.subprocess.PIPE if data is not None else asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(data), timeout)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        return None, "timed out"
+    if proc.returncode:
+        return None, explain(host, proc.returncode, err.decode(errors="replace"))
+    return out, ""
+
+
 async def ensure_master(host: str) -> None:
     """Start a background control connection to host if there isn't one."""
     rc, _, _ = await _exec("ssh", *_ssh_opts(), "-O", "check", host, timeout=5)
