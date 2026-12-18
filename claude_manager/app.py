@@ -865,7 +865,7 @@ class MainScreen(Screen):
         cmd = ["claude", "--resume", r.session_id]
         if fork:
             cmd += ["--fork-session", "--name", name]
-        await self.launch(host, name, r.cwd, cmd)
+        await self.launch(host, name, r.cwd, cmd, like=r.tmux_name if fork else None)
         self.load_recent()
 
     @work(exclusive=True, group="recent-launch")
@@ -953,6 +953,20 @@ class MainScreen(Screen):
         else:
             remote.groups.pop(session, None)
         return True
+
+    async def _place_like(self, host: str, like: str, session: str) -> None:
+        """Pin session and put it in like's group if like (on the same host) is pinned / grouped."""
+        key = row_key(host, like)
+        pinned, group = key in self.pinned_keys(), self.group_members().get(key)
+        if group:
+            await self._set_group(host, session, group)
+        if not pinned:
+            return
+        if host == hosts.LOCAL:
+            pins.set_pinned(session, True)
+        elif (remote := self.remotes.get(host)) and remote.pins is not None:
+            if (await hosts.rpc(host, {"op": "pin", "session": session, "pinned": True})).get("ok"):
+                remote.pins.add(session)
 
     async def delete_group(self, group: str) -> None:
         """Take every session out of `group` (on its host) and drop it from the order. Sessions on
@@ -1360,14 +1374,20 @@ class MainScreen(Screen):
         )
         if name:
             await self.launch(row.host, name, directory,
-                              ["claude", "--resume", target, "--fork-session", "--name", name])
+                              ["claude", "--resume", target, "--fork-session", "--name", name],
+                              like=row.session_name)
 
-    async def launch(self, host: str, name: str, directory: str, command: list[str]) -> None:
+    async def launch(self, host: str, name: str, directory: str, command: list[str],
+                     like: str | None = None) -> None:
+        """Start claude-<name> on host. like: a session (a fork's parent) whose pin and group the
+        new one gets."""
         session = state.SESSION_PREFIX + name
         if host == hosts.LOCAL:
             if not tmux.new_session(session, directory, command):
                 self.notify(f"Couldn't create tmux session {session}", severity="error")
                 return
+            if like:
+                await self._place_like(host, like, session)
             await self.refresh_sessions()
             await self.rebuild_list(select=row_key(host, session))
         else:
@@ -1377,6 +1397,8 @@ class MainScreen(Screen):
                 self.notify(f"Couldn't start {session} on {host}: {result.get('error') or 'failed'}",
                             severity="error")
                 return
+            if like:
+                await self._place_like(host, like, session)
             self.want_select = row_key(host, session)
         self.go_to(host, session)
 
